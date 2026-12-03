@@ -9,7 +9,10 @@
 #include "options.h"
 #include <atomic>
 #include <mutex>
+#include <zlib.h>
+#ifdef HAVE_LIBDEFLATE
 #include <libdeflate.h>
+#endif
 #include "singleproducersingleconsumerlist.h"
 
 using namespace std;
@@ -55,12 +58,14 @@ private:
     SingleProducerSingleConsumerList<string*>** mBufferLists;
     int mWorkingBufferList;
 
-    // pwrite mode: parallel libdeflate gz compression + direct file write
+    // pwrite mode: parallel gzip compression + direct file write
     bool mPwriteMode;
     int mFd;
     OffsetSlot* mOffsetRing;
     size_t* mNextSeq;
+#ifdef HAVE_LIBDEFLATE
     libdeflate_compressor** mCompressors;
+#endif
     char** mCompBufs;       // per-worker pre-allocated compress output buffers
     size_t* mCompBufSizes;  // per-worker buffer sizes
 };

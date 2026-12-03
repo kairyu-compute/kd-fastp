@@ -26,10 +26,30 @@ SOFTWARE.
 #include "util.h"
 #include <string.h>
 
+static size_t zlibGzipCompressMember(const char* src, size_t srcLen, int level,
+                                     char* dst, size_t dstCap) {
+	z_stream zs;
+	memset(&zs, 0, sizeof(zs));
+	if (deflateInit2(&zs, level, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+		return 0;
+	}
+	zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(src));
+	zs.avail_in = static_cast<uInt>(srcLen);
+	zs.next_out = reinterpret_cast<Bytef*>(dst);
+	zs.avail_out = static_cast<uInt>(dstCap);
+
+	int ret = deflate(&zs, Z_FINISH);
+	size_t outSize = (ret == Z_STREAM_END) ? static_cast<size_t>(zs.total_out) : 0;
+	deflateEnd(&zs);
+	return outSize;
+}
+
 Writer::Writer(Options* opt, string filename, int compression, bool isSTDOUT){
 	mCompression = compression;
 	mFilename = filename;
+#ifdef HAVE_LIBDEFLATE
 	mCompressor = NULL;
+#endif
 	mZipped = false;
 	haveToClose = true;
 	mBuffer = NULL;
@@ -68,10 +88,14 @@ void Writer::init(){
 		return ;
 	}
 	if (ends_with(mFilename, ".gz")){
-		mCompressor = libdeflate_alloc_compressor(mCompression);
-		if(mCompressor == NULL) {
-			error_exit("Failed to alloc libdeflate_alloc_compressor, please check the libdeflate library.");
+#ifdef HAVE_LIBDEFLATE
+		if (!kdFastpForceZlib()) {
+			mCompressor = libdeflate_alloc_compressor(mCompression);
+			if(mCompressor == NULL) {
+				error_exit("Failed to alloc libdeflate_alloc_compressor, please check the libdeflate library.");
+			}
 		}
+#endif
 		mZipped = true;
 		mFP = fopen(mFilename.c_str(), "wb");
 		if(mFP == NULL) {
@@ -82,8 +106,6 @@ void Writer::init(){
 		if(mFP == NULL) {
 			error_exit("Failed to write: " + mFilename);
 		}
-		//mOutStream = new ofstream();
-		//mOutStream->open(mFilename.c_str(), ifstream::out);
 	}
 }
 
@@ -108,36 +130,52 @@ bool Writer::write(const char* strdata, size_t size) {
 }
 
 bool Writer::writeInternal(const char* strdata, size_t size) {
-	size_t written;
 	bool status;
-	
+
 	if(mZipped){
-		size_t bound = libdeflate_gzip_compress_bound(mCompressor, size);
-		void* out = malloc(bound);
-		size_t outsize = libdeflate_gzip_compress(mCompressor, strdata, size, out, bound);
-		if(outsize == 0)
+#ifdef HAVE_LIBDEFLATE
+		if (mCompressor != NULL) {
+			size_t bound = libdeflate_gzip_compress_bound(mCompressor, size);
+			void* out = malloc(bound);
+			if (!out) error_exit("Failed to allocate gzip output buffer");
+			size_t outsize = libdeflate_gzip_compress(mCompressor, strdata, size, out, bound);
+			if(outsize == 0)
+				status = false;
+			else {
+				size_t ret = fwrite(out, 1, outsize, mFP);
+				status = ret == outsize;
+			}
+			free(out);
+			return status;
+		}
+#endif
+		size_t bound = compressBound(static_cast<uLong>(size)) + 64;
+		char* out = static_cast<char*>(malloc(bound));
+		if (!out) error_exit("Failed to allocate zlib gzip output buffer");
+		size_t outsize = zlibGzipCompressMember(strdata, size, mCompression, out, bound);
+		if (outsize == 0)
 			status = false;
 		else {
-			size_t ret = fwrite(out, 1, outsize, mFP );
-			status = ret>0;
-			//mOutStream->write((char*)out, outsize);
-			//status = !mOutStream->fail();
+			size_t ret = fwrite(out, 1, outsize, mFP);
+			status = ret == outsize;
 		}
 		free(out);
 	}
 	else{
-		size_t ret = fwrite(strdata, 1, size, mFP );
-		status = ret>0;
+		size_t ret = fwrite(strdata, 1, size, mFP);
+		status = ret == size;
 	}
 	return status;
 }
 
 void Writer::close(){
 	if (mZipped){
+#ifdef HAVE_LIBDEFLATE
 		if (mCompressor){
 			libdeflate_free_compressor(mCompressor);
 			mCompressor = NULL;
 		}
+#endif
 	}
 	if(mBuffer) {
 		free(mBuffer);

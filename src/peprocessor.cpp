@@ -15,7 +15,7 @@
 
 PairEndProcessor::PairEndProcessor(Options* opt){
     mOptions = opt;
-    mPackInMemLimit = packInMemLimit(mOptions->thread);
+    mPackInMemLimit = packInMemLimit(mOptions->thread, mOptions->packInMemLimitOverride);
     mLeftReaderFinished = false;
     mRightReaderFinished = false;
     mFinishedThreads = 0;
@@ -745,14 +745,18 @@ void PairEndProcessor::readerTask(bool isLeft)
     int bgzfBudget = 0;
     if (gzInputs > 0)
         bgzfBudget = std::max(1, ((int)cpus - existingThreads) / gzInputs);
+    if (mOptions->bgzfThreadBudgetMax > 0 && bgzfBudget > mOptions->bgzfThreadBudgetMax)
+        bgzfBudget = mOptions->bgzfThreadBudgetMax;
 
     FastqReader* reader = NULL;
     if(isLeft) {
-        reader = new FastqReader(mOptions->in1, true, mOptions->phred64, bgzfBudget);
+        reader = new FastqReader(mOptions->in1, true, mOptions->phred64, bgzfBudget,
+                                 mOptions->readerBufferSize, mOptions->bgzfRingSizeMax);
         reader->setReadPool(mLeftReadPool);
     }
     else {
-        reader = new FastqReader(mOptions->in2, true, mOptions->phred64, bgzfBudget);
+        reader = new FastqReader(mOptions->in2, true, mOptions->phred64, bgzfBudget,
+                                 mOptions->readerBufferSize, mOptions->bgzfRingSizeMax);
         reader->setReadPool(mRightReadPool);
     }
 
@@ -900,7 +904,9 @@ void PairEndProcessor::interleavedReaderTask()
     Read** dataRight = new Read*[PACK_SIZE];
     memset(dataLeft, 0, sizeof(Read*)*PACK_SIZE);
     memset(dataRight, 0, sizeof(Read*)*PACK_SIZE);
-    FastqReaderPair reader(mOptions->in1, mOptions->in2, true, mOptions->phred64,true);
+    FastqReaderPair reader(mOptions->in1, mOptions->in2, true, mOptions->phred64, true,
+                           mOptions->bgzfThreadBudgetMax, mOptions->readerBufferSize,
+                           mOptions->bgzfRingSizeMax);
     int count=0;
     bool needToBreak = false;
     ReadPair* pair = new ReadPair();

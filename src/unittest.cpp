@@ -16,7 +16,7 @@ UnitTest::UnitTest(){
 
 }
 
-void UnitTest::run(){
+bool UnitTest::run(){
     bool passed = true;
     passed &= report(fastp_simd::testSimd(), "fastp_simd::testSimd");
     passed &= report(Sequence::test(), "Sequence::test");
@@ -31,6 +31,7 @@ void UnitTest::run(){
     passed &= report(Evaluator::test(), "Evaluator::test");
     printf("\n==========================\n");
     printf("%s\n\n", passed?"ALL PASSED":"FAILED");
+    return passed;
 }
 
 bool UnitTest::report(bool result, string message) {

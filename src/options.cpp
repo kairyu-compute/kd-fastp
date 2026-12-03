@@ -1,8 +1,14 @@
 #include "options.h"
+#include "common.h"
 #include "util.h"
 #include <iostream>
 #include <fstream>
 #include <string.h>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <sstream>
 #include "fastareader.h"
 #include <thread>
 
@@ -29,6 +35,153 @@ Options::Options(){
     seqLen2 = 151;
     fixMGI = false;
     writerBufferSize = 0x01L<<22; // 4M writer buffer for per output by default
+    memoryBudgetBytes = 0;
+    memoryBudgetSpec = "";
+    packInMemLimitOverride = 0;
+    bgzfThreadBudgetMax = 0;
+    bgzfRingSizeMax = 64;
+    readerBufferSize = 0x01L<<23; // 8M reader buffer by default
+}
+
+bool Options::parseMemoryBudget(const string& rawSpec, size_t& outBytes, string& errMsg) {
+    string s = ::trim(rawSpec);
+    if (s.empty()) {
+        errMsg = "empty --memory-budget value";
+        return false;
+    }
+    if (s[0] == '-') {
+        errMsg = "--memory-budget must be positive: " + rawSpec;
+        return false;
+    }
+    size_t idx = 0;
+    bool seenDigit = false;
+    bool seenDot = false;
+    while (idx < s.size()) {
+        char c = s[idx];
+        if (std::isdigit(static_cast<unsigned char>(c))) {
+            seenDigit = true;
+            idx++;
+        } else if (c == '.' && !seenDot) {
+            seenDot = true;
+            idx++;
+        } else {
+            break;
+        }
+    }
+    if (!seenDigit) {
+        errMsg = "invalid --memory-budget number: " + rawSpec;
+        return false;
+    }
+    double val = std::strtod(s.substr(0, idx).c_str(), NULL);
+    if (!std::isfinite(val) || val <= 0.0) {
+        errMsg = "invalid --memory-budget value: " + rawSpec;
+        return false;
+    }
+    string unit = ::trim(s.substr(idx));
+    for (size_t i = 0; i < unit.size(); i++) {
+        unit[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(unit[i])));
+    }
+    double mult = 1.0;
+    if (unit.empty() || unit == "b") {
+        mult = 1.0;
+    } else if (unit == "k" || unit == "kb" || unit == "kib") {
+        mult = (unit == "kb") ? 1000.0 : 1024.0;
+    } else if (unit == "m" || unit == "mb" || unit == "mib") {
+        mult = (unit == "mb") ? 1000.0 * 1000.0 : 1024.0 * 1024.0;
+    } else if (unit == "g" || unit == "gb" || unit == "gib") {
+        mult = (unit == "gb") ? 1000.0 * 1000.0 * 1000.0 : 1024.0 * 1024.0 * 1024.0;
+    } else if (unit == "t" || unit == "tb" || unit == "tib") {
+        mult = (unit == "tb") ? 1e12 : 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    } else {
+        errMsg = "unknown --memory-budget unit '" + unit + "' in: " + rawSpec;
+        return false;
+    }
+    double bytesD = val * mult;
+    const double minBytes = 32.0 * 1024.0 * 1024.0;
+    if (bytesD < minBytes) {
+        errMsg = "--memory-budget must be at least 32M: " + rawSpec;
+        return false;
+    }
+    if (bytesD > static_cast<double>(SIZE_MAX / 2)) {
+        errMsg = "--memory-budget overflow: " + rawSpec;
+        return false;
+    }
+    outBytes = static_cast<size_t>(bytesD);
+    return true;
+}
+
+void Options::applyMemoryBudget(bool userSpecifiedThread) {
+    if (memoryBudgetBytes == 0)
+        return;
+
+    const size_t MiB = 1024UL * 1024UL;
+    const size_t GiB = 1024UL * MiB;
+
+    int suggestedThreads = thread;
+    if (memoryBudgetBytes < 256UL * MiB) {
+        suggestedThreads = 1;
+        packInMemLimitOverride = 4;
+        readerBufferSize = 1UL * MiB;
+        writerBufferSize = 512UL * 1024UL;
+        bgzfThreadBudgetMax = 1;
+        bgzfRingSizeMax = 8;
+    } else if (memoryBudgetBytes < 512UL * MiB) {
+        suggestedThreads = 2;
+        packInMemLimitOverride = 8;
+        readerBufferSize = 2UL * MiB;
+        writerBufferSize = 1UL * MiB;
+        bgzfThreadBudgetMax = 1;
+        bgzfRingSizeMax = 16;
+    } else if (memoryBudgetBytes < 2UL * GiB) {
+        suggestedThreads = 4;
+        packInMemLimitOverride = 16;
+        readerBufferSize = 4UL * MiB;
+        writerBufferSize = 2UL * MiB;
+        bgzfThreadBudgetMax = 2;
+        bgzfRingSizeMax = 32;
+    } else if (memoryBudgetBytes < 4UL * GiB) {
+        suggestedThreads = 8;
+        packInMemLimitOverride = 24;
+        readerBufferSize = 4UL * MiB;
+        writerBufferSize = 4UL * MiB;
+        bgzfThreadBudgetMax = 4;
+        bgzfRingSizeMax = 48;
+    } else {
+        suggestedThreads = thread;
+        packInMemLimitOverride = PACK_IN_MEM_LIMIT;
+        readerBufferSize = 8UL * MiB;
+        writerBufferSize = 4UL * MiB;
+        bgzfThreadBudgetMax = 4;
+        bgzfRingSizeMax = 64;
+    }
+
+    if (!userSpecifiedThread && suggestedThreads < thread) {
+        thread = suggestedThreads;
+    }
+    long effectivePackLimit = packInMemLimit(thread, packInMemLimitOverride);
+
+    cerr << "[M::kd_fastp_budget] mode=advisory budget=" << memoryBudgetSpec
+         << " (" << (memoryBudgetBytes / MiB) << " MiB)"
+         << " threads=" << thread << (userSpecifiedThread ? " (user)" : " (auto)")
+         << " pack_limit=" << effectivePackLimit
+         << " reader_buf=" << (readerBufferSize / 1024UL) << "KiB"
+         << " writer_buf=" << (writerBufferSize / 1024UL) << "KiB"
+         << " bgzf_max_threads=" << bgzfThreadBudgetMax
+         << " bgzf_ring_max=" << bgzfRingSizeMax << endl;
+
+    if (duplicate.enabled) {
+        size_t bloomBytes = (1UL << 30); // level 1 = 1 GiB
+        if (duplicate.accuracyLevel == 2) bloomBytes = 2UL * GiB;
+        else if (duplicate.accuracyLevel == 3) bloomBytes = 4UL * GiB;
+        else if (duplicate.accuracyLevel == 4) bloomBytes = 8UL * GiB;
+        else if (duplicate.accuracyLevel == 5) bloomBytes = 16UL * GiB;
+        else if (duplicate.accuracyLevel >= 6) bloomBytes = 32UL * GiB;
+        if (bloomBytes > memoryBudgetBytes) {
+            cerr << "[M::kd_fastp_budget] note: duplication Bloom filter virtual reservation is "
+                 << (bloomBytes / MiB) << " MiB (demand-paged via calloc; pass --dont_eval_duplication for strict physical RAM cap on deep datasets)"
+                 << endl;
+        }
+    }
 }
 
 void Options::init() {

@@ -30,6 +30,9 @@ int countMismatches(const char* a, const char* b, int len);
 // Returns mismatch count if <= limit, or a value > limit if exceeded.
 int countMismatchesBounded(const char* a, const char* b, int len, int limit);
 
+// Return a static human-readable identifier for the active SIMD backend.
+const char* simdBackendName();
+
 // Run all SIMD unit tests. Returns true if all pass.
 bool testSimd();
 

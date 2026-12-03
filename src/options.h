@@ -383,6 +383,16 @@ public:
     MergeOptions merge;
     // the buffer size for writer
     size_t writerBufferSize;
+    // advisory memory budgeting (kd-fastp)
+    size_t memoryBudgetBytes;
+    string memoryBudgetSpec;
+    long packInMemLimitOverride;
+    int bgzfThreadBudgetMax;
+    int bgzfRingSizeMax;
+    size_t readerBufferSize;
+
+    static bool parseMemoryBudget(const string& spec, size_t& outBytes, string& errMsg);
+    void applyMemoryBudget(bool userSpecifiedThread);
 
 };
 

@@ -1,7 +1,18 @@
 #ifndef COMMON_H
 #define COMMON_H
 
+#include <cstdlib>
+
 #define FASTP_VER "1.4.0"
+#define KD_FASTP_VER "0.1.0rc1"
+
+inline bool kdFastpForceZlib() {
+    static const bool forced = []() {
+        const char* val = std::getenv("KD_FASTP_FORCE_ZLIB");
+        return val != NULL && val[0] != '\0' && val[0] != '0';
+    }();
+    return forced;
+}
 
 #define _DEBUG false
 
@@ -41,8 +52,11 @@ static const int PACK_IN_MEM_LIMIT = 32;
 // Reader backpressure must therefore allow at least one in-flight pack per worker;
 // otherwise, with more workers than PACK_IN_MEM_LIMIT, readers stop before any
 // worker has a consumable pack and all threads wait forever (#721).
-inline long packInMemLimit(int threads) {
-    return threads * 2L > PACK_IN_MEM_LIMIT ? threads * 2L : PACK_IN_MEM_LIMIT;
+inline long packInMemLimit(int threads, long customLimit = 0) {
+    long minSafe = threads * 2L;
+    if (minSafe < 2L) minSafe = 2L;
+    long target = (customLimit > 0) ? customLimit : (long)PACK_IN_MEM_LIMIT;
+    return minSafe > target ? minSafe : target;
 }
 
 // different filtering results, bigger number means worse

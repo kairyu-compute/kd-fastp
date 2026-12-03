@@ -40,3 +40,7 @@ fastp
 # Test Output
 *.json
 *.html
+__pycache__/
+*.pyc
+kd-fastp
+build.log

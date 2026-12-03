@@ -8,25 +8,56 @@
 #include "options.h"
 #include "processor.h"
 #include "evaluator.h"
+#include "simd.h"
+#include <thread>
 
 // TODO: code refactoring to remove these global variables
 string command;
 mutex logmtx;
 
+static void printDoctor() {
+    cout << "kd-fastp " << KD_FASTP_VER << " (fastp " << FASTP_VER << ")" << endl;
+#if defined(__aarch64__) || defined(__arm64__)
+    cout << "arch: arm64" << endl;
+#elif defined(__x86_64__) || defined(_M_X64)
+    cout << "arch: x86_64" << endl;
+#else
+    cout << "arch: unknown" << endl;
+#endif
+    cout << "simd_backend: " << fastp_simd::simdBackendName() << endl;
+#ifdef HAVE_LIBDEFLATE
+    cout << "gzip_backend: " << (kdFastpForceZlib() ? "zlib (forced via KD_FASTP_FORCE_ZLIB)" : "libdeflate + zlib") << endl;
+#else
+    cout << "gzip_backend: zlib (HAVE_LIBDEFLATE=0)" << endl;
+#endif
+    cout << "isal_required: false" << endl;
+    cout << "highway_required: "
+#ifdef FASTP_USE_HIGHWAY
+         << "true"
+#else
+         << "false"
+#endif
+         << endl;
+    cout << "cpu_threads: " << std::thread::hardware_concurrency() << endl;
+    cout << "memory_budget_mode: advisory" << endl;
+}
+
 int main(int argc, char* argv[]){
     // display version info if no argument is given
     if(argc == 1) {
-        cerr << "fastp: an ultra-fast all-in-one FASTQ preprocessor" << endl << "version " << FASTP_VER << endl;
-        //cerr << "fastp --help to see the help"<<endl;
-        //return 0;
+        cerr << "kd-fastp: Kairyu-DNA FASTQ preprocessor (WhippetQC)" << endl
+             << "version " << KD_FASTP_VER << " (fastp " << FASTP_VER << ")" << endl;
     }
     if (argc == 2 && strcmp(argv[1], "test")==0){
         UnitTest tester;
-        tester.run();
-        return 0;
+        return tester.run() ? 0 : 1;
     }
     if (argc == 2 && (strcmp(argv[1], "-v")==0 || strcmp(argv[1], "--version")==0)){
-        cout << "fastp " << FASTP_VER << endl;
+        cout << "kd-fastp " << KD_FASTP_VER << " (fastp " << FASTP_VER << ")" << endl;
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--doctor")==0){
+        printDoctor();
         return 0;
     }
     cmdline::parser cmd;
@@ -141,8 +172,10 @@ int main(int argc, char* argv[]){
     cmd.add<string>("html", 'h', "the html format report file name", false, "fastp.html");
     cmd.add<string>("report_title", 'R', "should be quoted with \' or \", default is \"fastp report\"", false, "fastp report");
 
-    // threading
+    // threading & advisory memory budget
     cmd.add<int>("thread", 'w', "worker thread number, default is 3", false, 3);
+    cmd.add<string>("memory-budget", 0, "advisory RAM budget (e.g. 256M, 2G, 8G) to bound pack queues, I/O buffers, and auto worker threads", false, "");
+    cmd.add("doctor", 0, "print kd-fastp build, SIMD, and compression backend diagnostics and exit");
 
     // split the output
     cmd.add<int>("split", 's', "split output by limiting total split file number with this option (2~999), a sequential number prefix will be added to output name ( 0001.out.fq, 0002.out.fq...), disabled by default", false, 0);
@@ -348,8 +381,20 @@ int main(int argc, char* argv[]){
     opt.overlapDiffLimit = cmd.get<int>("overlap_diff_limit");
     opt.overlapDiffPercentLimit = cmd.get<int>("overlap_diff_percent_limit");
 
-    // threading
+    // threading & memory budget
     opt.thread = cmd.get<int>("thread");
+    if (cmd.exist("doctor")) {
+        printDoctor();
+        return 0;
+    }
+    if (cmd.exist("memory-budget")) {
+        opt.memoryBudgetSpec = cmd.get<string>("memory-budget");
+        string budgetErr;
+        if (!Options::parseMemoryBudget(opt.memoryBudgetSpec, opt.memoryBudgetBytes, budgetErr)) {
+            error_exit(budgetErr);
+        }
+        opt.applyMemoryBudget(cmd.exist("thread"));
+    }
 
     // reporting
     opt.jsonFile = cmd.get<string>("json");

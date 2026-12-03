@@ -7,73 +7,93 @@ BINDIR ?= $(PREFIX)/bin
 INCLUDE_DIRS ?=
 LIBRARY_DIRS ?=
 
-# Auto-detect library paths via pkg-config (works with conda, brew, system packages)
+# Portable kd-fastp build options:
+# HAVE_LIBDEFLATE=1 (default): uses libdeflate for parallel BGZF decode, compact
+#   single-member gzip decode, and parallel gzip output, with streaming zlib fallback.
+# HAVE_LIBDEFLATE=0: pure zlib build requiring zero third-party compression libraries.
+# HAVE_HWY=0 (default): uses native ARM64 NEON / x86-64 SSE2 / portable scalar SIMD.
+HAVE_LIBDEFLATE ?= 1
+HAVE_HWY ?= 0
+
 PKG_CONFIG ?= pkg-config
-HWY_CFLAGS := $(shell $(PKG_CONFIG) --cflags libhwy 2>/dev/null)
-HWY_LIBS := $(shell $(PKG_CONFIG) --libs-only-L libhwy 2>/dev/null)
-ISAL_CFLAGS := $(shell $(PKG_CONFIG) --cflags libisal 2>/dev/null)
-ISAL_LIBS := $(shell $(PKG_CONFIG) --libs-only-L libisal 2>/dev/null)
-DEFLATE_CFLAGS := $(shell $(PKG_CONFIG) --cflags libdeflate 2>/dev/null)
-DEFLATE_LIBS := $(shell $(PKG_CONFIG) --libs-only-L libdeflate 2>/dev/null)
+UNAME_S := $(shell uname -s)
+
+DEFLATE_CFLAGS :=
+DEFLATE_LIBS :=
+ifeq ($(HAVE_LIBDEFLATE),1)
+  DEFLATE_PKG_CFLAGS := $(shell $(PKG_CONFIG) --cflags libdeflate 2>/dev/null)
+  DEFLATE_PKG_LIBS := $(shell $(PKG_CONFIG) --libs libdeflate 2>/dev/null)
+  ifneq ($(strip $(DEFLATE_PKG_LIBS)),)
+    DEFLATE_CFLAGS := -DHAVE_LIBDEFLATE $(DEFLATE_PKG_CFLAGS)
+    DEFLATE_LIBS := $(DEFLATE_PKG_LIBS)
+  else
+    ifeq ($(UNAME_S),Darwin)
+      ifneq ($(wildcard /opt/homebrew/opt/libdeflate/include/libdeflate.h),)
+        DEFLATE_CFLAGS := -DHAVE_LIBDEFLATE -I/opt/homebrew/opt/libdeflate/include
+        DEFLATE_LIBS := -L/opt/homebrew/opt/libdeflate/lib -ldeflate
+      else
+        DEFLATE_CFLAGS := -DHAVE_LIBDEFLATE
+        DEFLATE_LIBS := -ldeflate
+      endif
+    else
+      DEFLATE_CFLAGS := -DHAVE_LIBDEFLATE
+      DEFLATE_LIBS := -ldeflate
+    endif
+  endif
+endif
+
+HWY_CFLAGS :=
+HWY_LIBS :=
+ifeq ($(HAVE_HWY),1)
+  HWY_CFLAGS := -DFASTP_USE_HIGHWAY $(shell $(PKG_CONFIG) --cflags libhwy 2>/dev/null)
+  HWY_LIBS := $(shell $(PKG_CONFIG) --libs libhwy 2>/dev/null)
+  ifeq ($(strip $(HWY_LIBS)),)
+    HWY_LIBS := -lhwy
+  endif
+endif
+
+ZLIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags zlib 2>/dev/null)
+ZLIB_LIBS := $(shell $(PKG_CONFIG) --libs zlib 2>/dev/null)
+ifeq ($(strip $(ZLIB_LIBS)),)
+  ZLIB_LIBS := -lz
+endif
 
 SRC := $(wildcard ${DIR_SRC}/*.cpp)
 OBJ := $(patsubst %.cpp,${DIR_OBJ}/%.o,$(notdir ${SRC}))
 
-TARGET := fastp
-
+TARGET := kd-fastp
 BIN_TARGET := ${TARGET}
 
 CXX ?= g++
-CXXFLAGS := -std=c++11 -pthread -g -O3 -MD -MP -I. -I${DIR_INC} $(foreach includedir,$(INCLUDE_DIRS),-I$(includedir)) $(HWY_CFLAGS) $(ISAL_CFLAGS) $(DEFLATE_CFLAGS) ${CXXFLAGS}
-LIBS := -lisal -ldeflate -lhwy -lpthread
+BASE_CXXFLAGS := -std=c++11 -pthread -g -O3 -MD -MP -I. -I${DIR_INC} \
+  $(foreach includedir,$(INCLUDE_DIRS),-I$(includedir)) \
+  $(DEFLATE_CFLAGS) $(HWY_CFLAGS) $(ZLIB_CFLAGS)
+ALL_CXXFLAGS := $(BASE_CXXFLAGS) $(CXXFLAGS)
 
-PKG_LDFLAGS := $(HWY_LIBS) $(ISAL_LIBS) $(DEFLATE_LIBS)
+LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) \
+  $(DEFLATE_LIBS) $(HWY_LIBS) $(ZLIB_LIBS) -lpthread $(LDFLAGS)
 
-UNAME_S := $(shell uname -s)
-FIND_STATIC = $(firstword $(foreach d,$(LIBRARY_DIRS),$(wildcard $(d)/lib$(1).a)) $(wildcard /usr/local/lib/lib$(1).a /opt/homebrew/lib/lib$(1).a))
-STATIC_LIBS :=
-DYNAMIC_LIBS :=
-$(foreach lib,isal deflate hwy,\
-  $(if $(call FIND_STATIC,$(lib)),\
-    $(eval STATIC_LIBS += $(call FIND_STATIC,$(lib))),\
-    $(eval DYNAMIC_LIBS += -l$(lib))))
+.PHONY: all clean install fastp
 
-ifeq ($(UNAME_S),Linux)
-  ifeq ($(DYNAMIC_LIBS),)
-    # All .a found: fully static binary (default for Linux)
-    LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(PKG_LDFLAGS) -static -Wl,--no-as-needed -pthread $(LIBS) $(LD_FLAGS)
-  else
-    # Some .a missing (e.g. conda): link .a directly + dynamic fallback
-    LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(PKG_LDFLAGS) $(STATIC_LIBS) $(DYNAMIC_LIBS) -lpthread $(LD_FLAGS)
-  endif
-else
-  # macOS: .a preferred, fallback to dynamic
-  LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(PKG_LDFLAGS) $(STATIC_LIBS) $(DYNAMIC_LIBS) -lpthread $(LD_FLAGS)
-endif
+all: $(BIN_TARGET)
 
-
-${BIN_TARGET}:${OBJ}
+$(BIN_TARGET): $(OBJ)
 	$(CXX) $(OBJ) -o $@ $(LD_FLAGS)
 
-# to force fully static linking (Linux only)
-STATIC_FLAGS := -static -Wl,--no-as-needed -pthread
-STATIC_LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(STATIC_FLAGS) $(LIBS) $(STATIC_LD_FLAGS)
-static:${OBJ}
-	$(CXX) $(OBJ) -o ${BIN_TARGET} $(STATIC_LD_FLAGS)
-.PHONY:static
+fastp: $(BIN_TARGET)
+	cp $(BIN_TARGET) fastp
 
 ${DIR_OBJ}/%.o:${DIR_SRC}/%.cpp
 	@mkdir -p $(@D)
-	$(CXX) -c $< -o $@ $(CXXFLAGS)
+	$(CXX) -c $< -o $@ $(ALL_CXXFLAGS)
 
-.PHONY:clean
 clean:
 	@rm -rf $(DIR_OBJ)
-	@rm -f $(TARGET)
+	@rm -f $(TARGET) fastp
 
-install:
+install: $(BIN_TARGET)
 	mkdir -p $(BINDIR)
-	install $(TARGET) $(BINDIR)/$(TARGET)
-	@echo "Installed."
+	install $(BIN_TARGET) $(BINDIR)/$(BIN_TARGET)
+	@echo "Installed $(BIN_TARGET)."
 
 -include $(OBJ:.o=.d)

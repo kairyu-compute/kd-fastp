@@ -14,7 +14,7 @@
 
 SingleEndProcessor::SingleEndProcessor(Options* opt){
     mOptions = opt;
-    mPackInMemLimit = packInMemLimit(mOptions->thread);
+    mPackInMemLimit = packInMemLimit(mOptions->thread, mOptions->packInMemLimitOverride);
     mReaderFinished = false;
     mFinishedThreads = 0;
     mFilter = new Filter(opt);
@@ -337,7 +337,10 @@ void SingleEndProcessor::readerTask()
     memset(data, 0, sizeof(Read*)*PACK_SIZE);
     int cpus = std::thread::hardware_concurrency();
     int bgzfBudget = std::max(1, ((int)cpus - mOptions->thread - 3) / 1);  // -workers -reader -writer
-    FastqReader reader(mOptions->in1, true, mOptions->phred64, bgzfBudget);
+    if (mOptions->bgzfThreadBudgetMax > 0 && bgzfBudget > mOptions->bgzfThreadBudgetMax)
+        bgzfBudget = mOptions->bgzfThreadBudgetMax;
+    FastqReader reader(mOptions->in1, true, mOptions->phred64, bgzfBudget,
+                       mOptions->readerBufferSize, mOptions->bgzfRingSizeMax);
     reader.setReadPool(mReadPool);
     int count=0;
     bool needToBreak = false;

@@ -2,6 +2,10 @@
 #include "fastqreader.h"
 #include <map>
 #include <memory.h>
+#include <string.h>
+#include <algorithm>
+#include <cstdint>
+#include <vector>
 #include "nucleotidetree.h"
 #include "knownadapters.h"
 
@@ -218,89 +222,199 @@ void Evaluator::evaluateReadNum(long& readNum) {
 }
 
 string Evaluator::checkKnownAdapters(Read** reads, long num) {
-    map<string, string> knownAdapters = getKnownAdapter();
-    map<string, int> possibleCounts;
-    map<string, int> mismatches;
+    // Exact pigeonhole 8-mer seed index over knownAdapters:
+    // For every valid match of length cmplen >= 8 with allowedMismatch = cmplen / 16,
+    // floor(cmplen / 8) >= floor(cmplen / 16) + 1 > allowedMismatch, so at least one
+    // aligned 8-byte block at offset 8*k inside the adapter must match verbatim.
+    // Replaying candidate (adapterIdx, pos) pairs in ascending order preserves
+    // exact bit-for-bit parity with upstream exhaustive scanning.
+    struct AdapterRef {
+        string seq;
+        string name;
+        int len;
+    };
+    struct SeedHit {
+        uint16_t adapterIdx;
+        uint16_t offset;
+    };
+    struct SeedSlot {
+        uint64_t key;
+        uint32_t start;
+        uint16_t count;
+    };
+    struct KnownAdapterIndex {
+        vector<AdapterRef> adapters;
+        vector<uint16_t> shortAdapters;
+        vector<SeedSlot> slots;
+        vector<SeedHit> entries;
+        enum : size_t {
+            TABLE_BITS = 13,
+            TABLE_SIZE = 1UL << TABLE_BITS,
+            TABLE_MASK = TABLE_SIZE - 1
+        };
+
+        KnownAdapterIndex() : slots(TABLE_SIZE, SeedSlot{0ULL, 0U, 0U}) {
+            map<string, string> known = getKnownAdapter();
+            adapters.reserve(known.size());
+            map<uint64_t, vector<SeedHit>> grouped;
+            uint16_t idx = 0;
+            for (const auto& kv : known) {
+                AdapterRef ref{kv.first, kv.second, static_cast<int>(kv.first.length())};
+                adapters.push_back(ref);
+                if (ref.len < 8) {
+                    shortAdapters.push_back(idx);
+                } else {
+                    const char* adata = ref.seq.data();
+                    for (int off = 0; off + 8 <= ref.len; off += 8) {
+                        uint64_t key = 0;
+                        memcpy(&key, adata + off, 8);
+                        grouped[key].push_back(SeedHit{idx, static_cast<uint16_t>(off)});
+                    }
+                }
+                idx++;
+            }
+            for (const auto& kv : grouped) {
+                uint64_t key = kv.first;
+                uint32_t start = static_cast<uint32_t>(entries.size());
+                for (const auto& hit : kv.second) {
+                    entries.push_back(hit);
+                }
+                size_t h = static_cast<size_t>((key * 11400714819323198485ULL) >> (64 - TABLE_BITS));
+                while (slots[h].key != 0ULL) {
+                    h = (h + 1) & TABLE_MASK;
+                }
+                slots[h] = SeedSlot{key, start, static_cast<uint16_t>(kv.second.size())};
+            }
+        }
+    };
+
+    static const KnownAdapterIndex kIndex;
+    const size_t numAdapters = kIndex.adapters.size();
+    vector<int> possibleCounts(numAdapters, 0);
+    vector<int> mismatches(numAdapters, 0);
 
     // for performance, up to 100k reads and 100M bases
     const int MAX_CHECK_READS = 100000;
-    const int MAX_CHECK_BASES = MAX_CHECK_READS*1000;
+    const int MAX_CHECK_BASES = MAX_CHECK_READS * 1000;
     // if we hit for 1000 times, then we exit
     const int MAX_HIT = 1000;
 
     const int matchReq = 8;
     const int allowOneMismatchForEach = 16;
 
-    map<string, string>::iterator iter;
-
-    for(iter = knownAdapters.begin(); iter!= knownAdapters.end(); iter++) {
-        string adapter = iter->first;
-        possibleCounts[adapter] = 0;
-        mismatches[adapter] = 0;
-    }
-
     long checkedReads = 0;
     long checkedBases = 0;
     int curMaxCount = 0;
-    for (long i=0; i<num; i++) {
-        Read* r = reads[i];
+
+    vector<uint64_t> candidates;
+    candidates.reserve(64);
+
+    for (long rIdx = 0; rIdx < num; rIdx++) {
+        Read* r = reads[rIdx];
         const char* rdata = r->mSeq->c_str();
         int rlen = r->length();
 
         checkedReads++;
-        checkedBases+= rlen;
-        if(checkedReads > MAX_CHECK_READS || checkedBases > MAX_CHECK_BASES)
+        checkedBases += rlen;
+        if (checkedReads > MAX_CHECK_READS || checkedBases > MAX_CHECK_BASES)
             break;
-        if(curMaxCount > MAX_HIT)
+        if (curMaxCount > MAX_HIT)
             break;
-        for(iter = knownAdapters.begin(); iter!= knownAdapters.end(); iter++) {
-            string adapter = iter->first;
-            const char* adata = adapter.c_str();
-            int alen = adapter.length();
-            if(alen >= rlen)
-                continue;
-            // this one is not the candidate, skip it for speedup
-            if(curMaxCount > 20 && possibleCounts[adapter] <curMaxCount/10) {
-                continue; 
-            }
-            for(int pos = 0; pos<rlen-matchReq; pos++) {
-                int cmplen = min(rlen - pos, alen);
-                int allowedMismatch = cmplen/allowOneMismatchForEach;
-                int mismatch = 0;
-                bool matched = true;
-                for(int i=0; i<cmplen; i++) {
-                    if( adata[i] != rdata[i+pos] ){
-                        mismatch++;
-                        if(mismatch > allowedMismatch) {
-                            matched = false;
-                            break;
+
+        if (rlen <= matchReq)
+            continue;
+
+        candidates.clear();
+        const int maxPos = rlen - matchReq;
+        for (int p = 0; p + 8 <= rlen; p++) {
+            uint64_t key = 0;
+            memcpy(&key, rdata + p, 8);
+            size_t h = static_cast<size_t>((key * 11400714819323198485ULL) >> (64 - KnownAdapterIndex::TABLE_BITS));
+            while (true) {
+                const SeedSlot& slot = kIndex.slots[h];
+                if (slot.key == 0ULL)
+                    break;
+                if (slot.key == key) {
+                    const uint32_t end = slot.start + slot.count;
+                    for (uint32_t e = slot.start; e < end; e++) {
+                        const SeedHit& hit = kIndex.entries[e];
+                        int pos = p - static_cast<int>(hit.offset);
+                        if (pos >= 0 && pos < maxPos && kIndex.adapters[hit.adapterIdx].len < rlen) {
+                            candidates.push_back((static_cast<uint64_t>(hit.adapterIdx) << 32) | static_cast<uint32_t>(pos));
                         }
                     }
-                }
-                if(matched) {
-                    possibleCounts[adapter]++;
-                    if(curMaxCount < possibleCounts[adapter])
-                        curMaxCount = possibleCounts[adapter];
-                    mismatches[adapter] += mismatch;
                     break;
                 }
+                h = (h + 1) & KnownAdapterIndex::TABLE_MASK;
+            }
+        }
+
+        for (uint16_t sIdx : kIndex.shortAdapters) {
+            if (kIndex.adapters[sIdx].len < rlen) {
+                for (int pos = 0; pos < maxPos; pos++) {
+                    candidates.push_back((static_cast<uint64_t>(sIdx) << 32) | static_cast<uint32_t>(pos));
+                }
+            }
+        }
+
+        if (candidates.empty())
+            continue;
+
+        if (candidates.size() > 1) {
+            std::sort(candidates.begin(), candidates.end());
+        }
+
+        uint64_t prevCand = UINT64_MAX;
+        int matchedAdapter = -1;
+        for (uint64_t cand : candidates) {
+            if (cand == prevCand)
+                continue;
+            prevCand = cand;
+
+            const int aIdx = static_cast<int>(cand >> 32);
+            if (aIdx == matchedAdapter)
+                continue;
+            if (curMaxCount > 20 && possibleCounts[aIdx] < curMaxCount / 10)
+                continue;
+
+            const int pos = static_cast<int>(cand & 0xFFFFFFFFULL);
+            const AdapterRef& aref = kIndex.adapters[aIdx];
+            const char* adata = aref.seq.data();
+            const int cmplen = min(rlen - pos, aref.len);
+            const int allowedMismatch = cmplen / allowOneMismatchForEach;
+            int mismatch = 0;
+            bool matched = true;
+            for (int k = 0; k < cmplen; k++) {
+                if (adata[k] != rdata[k + pos]) {
+                    mismatch++;
+                    if (mismatch > allowedMismatch) {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if (matched) {
+                possibleCounts[aIdx]++;
+                if (curMaxCount < possibleCounts[aIdx])
+                    curMaxCount = possibleCounts[aIdx];
+                mismatches[aIdx] += mismatch;
+                matchedAdapter = aIdx;
             }
         }
     }
 
-    string adapter = "";
+    int bestIdx = -1;
     int maxCount = 0;
-    map<string, int>::iterator iter2;
-    for(iter2 = possibleCounts.begin(); iter2 != possibleCounts.end(); iter2++) {
-        if(iter2->second > maxCount) {
-            adapter = iter2->first;
-            maxCount = iter2->second;
+    for (size_t aIdx = 0; aIdx < numAdapters; aIdx++) {
+        if (possibleCounts[aIdx] > maxCount) {
+            bestIdx = static_cast<int>(aIdx);
+            maxCount = possibleCounts[aIdx];
         }
     }
-    if(maxCount > checkedReads/50 || (maxCount > checkedReads/200 && mismatches[adapter] < checkedReads)) {
-        cerr << knownAdapters[adapter] << endl;
-        cerr << adapter << endl;
-        return adapter;
+    if (bestIdx >= 0 && (maxCount > checkedReads / 50 || (maxCount > checkedReads / 200 && mismatches[bestIdx] < checkedReads))) {
+        cerr << kIndex.adapters[bestIdx].name << endl;
+        cerr << kIndex.adapters[bestIdx].seq << endl;
+        return kIndex.adapters[bestIdx].seq;
     }
     return "";
 }

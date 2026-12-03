@@ -9,7 +9,13 @@
 #include <mutex>
 #include <condition_variable>
 #include <vector>
-#include <isa-l/igzip_lib.h>
+#include <algorithm>
+#include <zlib.h>
+#include "common.h"
+
+#ifdef HAVE_LIBDEFLATE
+#include <libdeflate.h>
+#endif
 
 static const int BGZF_HEADER_SIZE = 18;
 static const int BGZF_MAX_BLOCK_SIZE = 65536;
@@ -17,7 +23,8 @@ static const int BGZF_MAX_BLOCK_SIZE = 65536;
 static inline bool isBgzf(FILE* fp) {
     unsigned char h[18];
     long pos = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
+    if (pos < 0) return false;
+    if (fseek(fp, 0, SEEK_SET) != 0) return false;
     size_t n = fread(h, 1, 18, fp);
     fseek(fp, pos, SEEK_SET);
     if (n < 18) return false;
@@ -32,7 +39,7 @@ static inline uint32_t bgzfBlockSize(const unsigned char* h) {
 
 // Parallel BGZF decompression with fixed thread pool.
 // All decompress threads start upfront; ring buffer provides backpressure.
-// Slot lifecycle: FREE → COMPRESSED → DECOMPRESSING → READY → FREE
+// Uses libdeflate per-worker decompressors by default with automatic zlib fallback.
 class BgzfMtReader {
     enum SlotState { FREE, COMPRESSED, DECOMPRESSING, READY, DONE };
 
@@ -45,34 +52,26 @@ class BgzfMtReader {
     };
 
 public:
-    // threadBudget: max decompress threads allowed for this reader.
-    // 0 = auto (use half of available CPU cores).
-    // Caller should compute: (hardware_concurrency - workers - readers - writers) / num_gz_inputs
-    BgzfMtReader(FILE* fp, int threadBudget = 0)
+    BgzfMtReader(FILE* fp, int threadBudget = 0, int maxRingSlots = 64)
         : mFp(fp), mConsumeIdx(0), mConsumeOffset(0),
           mProduceIdx(0), mStop(false) {
-        int cpus = std::thread::hardware_concurrency();
+        int cpus = static_cast<int>(std::thread::hardware_concurrency());
         if (cpus < 2) cpus = 2;
-        if (cpus > 8) cpus = 8; // cap at 8 cores for now, to avoid starving workers
+        if (cpus > 8) cpus = 8;
         mMaxPool = (threadBudget > 0) ? threadBudget : std::max(1, cpus / 2);
+        int ringCap = (maxRingSlots >= 4 && maxRingSlots <= 64) ? maxRingSlots : 64;
         mRingSize = mMaxPool * 4;
-        if (mRingSize < 16) mRingSize = 16;
-        if (mRingSize > 64) mRingSize = 64;  // cap at ~8MB per reader
+        if (mRingSize < 8) mRingSize = 8;
+        if (mRingSize > ringCap) mRingSize = ringCap;
+        if (mRingSize < 4) mRingSize = 4;
         mSlots = new Slot[mRingSize];
 
-        // Start all decompress threads upfront — ring buffer handles backpressure
         for (int i = 0; i < mMaxPool; i++)
             mPool.push_back(new std::thread(&BgzfMtReader::decompWorker, this));
         mReaderThread = new std::thread(&BgzfMtReader::readerLoop, this);
     }
 
     ~BgzfMtReader() {
-        // Publish mStop while holding every CV's mutex before notifying. mStop is a
-        // wait predicate for all three CVs; a thread that has evaluated its predicate
-        // as false but not yet parked still holds that mutex, so taking all three here
-        // serializes the stop+notify against that gap. Storing mStop outside the locks
-        // (as before) lets notify_all() slip into that window and be missed, leaving a
-        // worker parked forever and the join() below hung — an intermittent deadlock.
         {
             std::lock_guard<std::mutex> l1(mProduceMtx);
             std::lock_guard<std::mutex> l2(mDecompMtx);
@@ -107,8 +106,6 @@ public:
             mConsumeOffset += tocopy;
 
             if (mConsumeOffset >= s.decompLen) {
-                // Publish FREE under mProduceMtx so readerLoop, which waits on
-                // mProduceCv for this slot to free up, cannot miss the wakeup.
                 {
                     std::lock_guard<std::mutex> lk(mProduceMtx);
                     s.state.store(FREE, std::memory_order_release);
@@ -147,14 +144,11 @@ private:
 
             if (bsize == 28) {
                 uint32_t isize = s.comp[24]|(s.comp[25]<<8)|(s.comp[26]<<16)|(s.comp[27]<<24);
-                // An embedded BGZF EOF marker is just an empty block. It can
-                // appear when valid BGZF files are concatenated.
+                // An embedded BGZF EOF marker is an empty block when BGZF files are concatenated.
                 if (isize == 0) continue;
             }
 
             s.compLen = bsize;
-            // Publish the COMPRESSED slot (state + mProduceIdx, which claimSlot scans)
-            // under mDecompMtx so a decompWorker parked on mDecompCv cannot miss it.
             {
                 std::lock_guard<std::mutex> lk(mDecompMtx);
                 s.state.store(COMPRESSED, std::memory_order_release);
@@ -165,6 +159,23 @@ private:
     }
 
     void decompWorker() {
+        const bool useZlib = kdFastpForceZlib();
+#ifdef HAVE_LIBDEFLATE
+        libdeflate_decompressor* ld = useZlib ? nullptr : libdeflate_alloc_decompressor();
+#endif
+        z_stream zs;
+        bool zsInit = false;
+#ifdef HAVE_LIBDEFLATE
+        if (ld == nullptr) {
+#endif
+            memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, 16 + MAX_WBITS) == Z_OK) {
+                zsInit = true;
+            }
+#ifdef HAVE_LIBDEFLATE
+        }
+#endif
+
         while (!mStop) {
             Slot* target = nullptr;
             {
@@ -172,28 +183,46 @@ private:
                 mDecompCv.wait(lk, [&]() {
                     return mStop.load(std::memory_order_relaxed) || claimSlot(&target);
                 });
-                if (mStop && !target) return;
+                if (mStop && !target) break;
                 if (!target) continue;
             }
 
-            struct inflate_state ist;
-            isal_inflate_init(&ist);
-            ist.crc_flag = ISAL_GZIP;
-            ist.next_in = target->comp;
-            ist.avail_in = target->compLen;
-            ist.next_out = target->decomp;
-            ist.avail_out = BGZF_MAX_BLOCK_SIZE;
-            int ret = isal_inflate_stateless(&ist);
-            target->decompLen = (ret == ISAL_DECOMP_OK) ? (int)ist.total_out : 0;
+            int decompLen = 0;
+#ifdef HAVE_LIBDEFLATE
+            if (ld != nullptr) {
+                size_t actualOut = 0;
+                enum libdeflate_result res = libdeflate_gzip_decompress(
+                    ld, target->comp, static_cast<size_t>(target->compLen),
+                    target->decomp, BGZF_MAX_BLOCK_SIZE, &actualOut);
+                decompLen = (res == LIBDEFLATE_SUCCESS) ? static_cast<int>(actualOut) : 0;
+            } else
+#endif
+            if (zsInit) {
+                inflateReset(&zs);
+                zs.next_in = target->comp;
+                zs.avail_in = static_cast<uInt>(target->compLen);
+                zs.next_out = target->decomp;
+                zs.avail_out = static_cast<uInt>(BGZF_MAX_BLOCK_SIZE);
+                int ret = inflate(&zs, Z_FINISH);
+                decompLen = (ret == Z_STREAM_END) ? static_cast<int>(zs.total_out) : 0;
+            }
+            target->decompLen = decompLen;
 
-            // Publish READY under mConsumeMtx so the consumer parked in read() on
-            // mConsumeCv cannot miss the wakeup for this slot.
             {
                 std::lock_guard<std::mutex> lk(mConsumeMtx);
                 target->state.store(READY, std::memory_order_release);
             }
             mConsumeCv.notify_one();
         }
+
+        if (zsInit) {
+            inflateEnd(&zs);
+        }
+#ifdef HAVE_LIBDEFLATE
+        if (ld != nullptr) {
+            libdeflate_free_decompressor(ld);
+        }
+#endif
     }
 
     bool claimSlot(Slot** out) {
@@ -212,10 +241,6 @@ private:
     }
 
     void markDone(Slot& s) {
-        // Publish DONE under mConsumeMtx before notifying: the consumer in read()
-        // waits on mConsumeCv for READY/DONE, and at EOF this is the terminal
-        // notification (no further producer follows), so a lost wakeup here would
-        // strand the reader thread in read() forever.
         {
             std::lock_guard<std::mutex> lk(mConsumeMtx);
             s.state.store(DONE, std::memory_order_release);
@@ -224,7 +249,7 @@ private:
         mDecompCv.notify_all();
     }
 
-    FILE* mFp;  // not owned — caller must keep open for lifetime of BgzfMtReader
+    FILE* mFp;  // not owned: caller keeps open for lifetime of BgzfMtReader
     Slot* mSlots;
     int mRingSize;
     std::atomic<int> mConsumeIdx;

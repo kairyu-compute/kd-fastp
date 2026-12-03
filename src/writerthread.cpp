@@ -8,6 +8,24 @@
 #include <thread>
 #include <chrono>
 
+static size_t zlibGzipCompressPwrite(const char* src, size_t srcLen, int level,
+                                     char* dst, size_t dstCap) {
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, level, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return 0;
+    }
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(src));
+    zs.avail_in = static_cast<uInt>(srcLen);
+    zs.next_out = reinterpret_cast<Bytef*>(dst);
+    zs.avail_out = static_cast<uInt>(dstCap);
+
+    int ret = deflate(&zs, Z_FINISH);
+    size_t outSize = (ret == Z_STREAM_END) ? static_cast<size_t>(zs.total_out) : 0;
+    deflateEnd(&zs);
+    return outSize;
+}
+
 WriterThread::WriterThread(Options* opt, string filename, bool isSTDOUT){
     mOptions = opt;
     mWriter1 = NULL;
@@ -18,7 +36,9 @@ WriterThread::WriterThread(Options* opt, string filename, bool isSTDOUT){
     mFd = -1;
     mOffsetRing = NULL;
     mNextSeq = NULL;
+#ifdef HAVE_LIBDEFLATE
     mCompressors = NULL;
+#endif
     mCompBufs = NULL;
     mCompBufSizes = NULL;
     mBufferLists = NULL;
@@ -31,9 +51,13 @@ WriterThread::WriterThread(Options* opt, string filename, bool isSTDOUT){
         mNextSeq = new size_t[mOptions->thread];
         for (int t = 0; t < mOptions->thread; t++)
             mNextSeq[t] = t;
-        mCompressors = new libdeflate_compressor*[mOptions->thread];
-        for (int t = 0; t < mOptions->thread; t++)
-            mCompressors[t] = libdeflate_alloc_compressor(mOptions->compression);
+#ifdef HAVE_LIBDEFLATE
+        if (!kdFastpForceZlib()) {
+            mCompressors = new libdeflate_compressor*[mOptions->thread];
+            for (int t = 0; t < mOptions->thread; t++)
+                mCompressors[t] = libdeflate_alloc_compressor(mOptions->compression);
+        }
+#endif
         size_t initBufSize = PACK_SIZE * 500;
         mCompBufs = new char*[mOptions->thread];
         mCompBufSizes = new size_t[mOptions->thread];
@@ -116,17 +140,34 @@ void WriterThread::input(int tid, string* data) {
 }
 
 void WriterThread::inputPwrite(int tid, string* data) {
-    size_t bound = libdeflate_gzip_compress_bound(mCompressors[tid], data->size());
-    // Grow per-worker buffer if needed
-    if (bound > mCompBufSizes[tid]) {
-        delete[] mCompBufs[tid];
-        mCompBufs[tid] = new char[bound];
-        mCompBufSizes[tid] = bound;
+    size_t outsize = 0;
+#ifdef HAVE_LIBDEFLATE
+    if (mCompressors != NULL) {
+        size_t bound = libdeflate_gzip_compress_bound(mCompressors[tid], data->size());
+        if (bound > mCompBufSizes[tid]) {
+            delete[] mCompBufs[tid];
+            mCompBufs[tid] = new char[bound];
+            mCompBufSizes[tid] = bound;
+        }
+        outsize = libdeflate_gzip_compress(mCompressors[tid], data->data(), data->size(),
+                                           mCompBufs[tid], bound);
+        if (outsize == 0)
+            error_exit("libdeflate gzip compression failed");
+    } else
+#endif
+    {
+        size_t bound = compressBound(static_cast<uLong>(data->size())) + 64;
+        if (bound > mCompBufSizes[tid]) {
+            delete[] mCompBufs[tid];
+            mCompBufs[tid] = new char[bound];
+            mCompBufSizes[tid] = bound;
+        }
+        outsize = zlibGzipCompressPwrite(data->data(), data->size(), mOptions->compression,
+                                         mCompBufs[tid], bound);
+        if (outsize == 0)
+            error_exit("zlib gzip compression failed");
     }
-    size_t outsize = libdeflate_gzip_compress(mCompressors[tid], data->data(), data->size(),
-                                               mCompBufs[tid], bound);
-    if (outsize == 0)
-        error_exit("libdeflate gzip compression failed");
+
     delete data;
     const char* writeData = mCompBufs[tid];
     size_t wsize = outsize;
@@ -144,7 +185,7 @@ void WriterThread::inputPwrite(int tid, string* data) {
         offset = mOffsetRing[prevSlot].cumulative_offset.load(std::memory_order_relaxed);
     }
 
-    // Publish offset BEFORE pwrite — next worker starts immediately
+    // Publish offset before pwrite so next worker starts immediately.
     size_t mySlot = seq & (OFFSET_RING_SIZE - 1);
     mOffsetRing[mySlot].cumulative_offset.store(offset + wsize, std::memory_order_relaxed);
     mOffsetRing[mySlot].published_seq.store(seq, std::memory_order_release);
@@ -172,11 +213,13 @@ void WriterThread::cleanup() {
         if (mFd >= 0) { close(mFd); mFd = -1; }
         delete[] mOffsetRing; mOffsetRing = NULL;
         delete[] mNextSeq; mNextSeq = NULL;
+#ifdef HAVE_LIBDEFLATE
         if (mCompressors) {
             for (int t = 0; t < mOptions->thread; t++)
                 libdeflate_free_compressor(mCompressors[t]);
             delete[] mCompressors; mCompressors = NULL;
         }
+#endif
         if (mCompBufs) {
             for (int t = 0; t < mOptions->thread; t++)
                 delete[] mCompBufs[t];

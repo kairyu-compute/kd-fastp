@@ -1,76 +1,98 @@
-name: fastp ci
+name: kd-fastp CI
+
 on:
   push:
-    branches: [master]
+    branches:
+      - main
+      - "release/**"
+    tags:
+      - "v*"
   pull_request:
-    branches: [master]
+  workflow_dispatch:
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 jobs:
-  build:
+  build-and-verify:
+    name: ${{ matrix.arch_label }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: macos-15
+            arch_label: macos-arm64
+          - os: ubuntu-24.04-arm
+            arch_label: linux-arm64
+          - os: ubuntu-24.04
+            arch_label: linux-x86_64
+
     steps:
-      - name: checkout
+      - name: Checkout repository with full history
         uses: actions/checkout@v4
-
-      - name: install dependencies (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential nasm
-
-      - name: build ISA-L static (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          git clone --depth=1 --branch v2.31.1 https://github.com/intel/isa-l.git /tmp/isa-l
-          cd /tmp/isa-l
-          ./autogen.sh
-          ./configure --prefix=/usr/local --enable-static --disable-shared
-          make -j$(nproc)
-          sudo make install
-
-      - name: build libdeflate static (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          git clone --depth=1 --branch v1.23 https://github.com/ebiggers/libdeflate.git /tmp/libdeflate
-          cd /tmp/libdeflate
-          cmake -B _build -DCMAKE_BUILD_TYPE=Release \
-            -DLIBDEFLATE_BUILD_STATIC_LIB=ON -DLIBDEFLATE_BUILD_SHARED_LIB=OFF \
-            -DLIBDEFLATE_BUILD_GZIP=OFF -DCMAKE_INSTALL_PREFIX=/usr/local
-          cmake --build _build -j$(nproc)
-          sudo cmake --install _build
-
-      - name: install dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install libdeflate isa-l
-
-      - name: build Highway
-        run: |
-          git clone --depth=1 --branch 1.3.0 https://github.com/google/highway.git /tmp/highway
-          cd /tmp/highway
-          cmake -B _build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-            -DHWY_ENABLE_TESTS=OFF -DHWY_ENABLE_EXAMPLES=OFF \
-            -DCMAKE_INSTALL_PREFIX=/usr/local
-          cmake --build _build -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-          sudo cmake --install _build
-
-      - name: build fastp
-        run: make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-
-      - name: smoke test
-        run: |
-          ./fastp --version
-          ./fastp -i testdata/R1.fq -o /dev/null
-
-      - name: upload binary
-        uses: actions/upload-artifact@v4
         with:
-          name: fastp-${{ runner.os }}-${{ runner.arch }}
-          path: fastp
+          fetch-depth: 0
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libdeflate pkg-config isa-l highway
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y build-essential zlib1g-dev libdeflate-dev pkg-config python3 libisal-dev libhwy-dev
+
+      - name: Build stock fastp v1.4.0 baseline
+        run: |
+          git worktree add --detach /tmp/stock-fastp-v1.4.0 ee125a52fddae9d8189e13cd8a33ad04988a1351
+          make -C /tmp/stock-fastp-v1.4.0 -j4 fastp
+          /tmp/stock-fastp-v1.4.0/fastp --version
+
+      - name: Build kd-fastp with portable SIMD and libdeflate
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=1 kd-fastp | tee build.log
+          if grep -E "march=native|mcpu=native|-msse|-mavx" build.log; then
+            echo "ERROR: non-portable CPU flag detected"
+            exit 1
+          fi
+          ./kd-fastp --version
+          ./kd-fastp --doctor
+
+      - name: Verify library linkage (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          otool -L ./kd-fastp
+          otool -L ./kd-fastp | grep -i libdeflate
+          if otool -L ./kd-fastp | grep -iE "libisal|libhwy"; then
+            echo "ERROR: unexpected isa-l or highway linkage in kd-fastp"
+            exit 1
+          fi
+
+      - name: Verify library linkage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ldd ./kd-fastp
+          ldd ./kd-fastp | grep -i libdeflate
+          if ldd ./kd-fastp | grep -iE "libisal|libhwy"; then
+            echo "ERROR: unexpected isa-l or highway linkage in kd-fastp"
+            exit 1
+          fi
+
+      - name: Run differential parity suite (HAVE_LIBDEFLATE=1)
+        run: |
+          python3 tests/ci_kd_fastp_parity.py \
+            --stock /tmp/stock-fastp-v1.4.0/fastp \
+            --kd-fastp ./kd-fastp
+
+      - name: Build and verify pure zlib fallback (HAVE_LIBDEFLATE=0)
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=0 kd-fastp
+          ./kd-fastp --doctor
+          python3 tests/ci_kd_fastp_parity.py \
+            --stock /tmp/stock-fastp-v1.4.0/fastp \
+            --kd-fastp ./kd-fastp

@@ -30,9 +30,11 @@ SOFTWARE.
 #include "common.h"
 #include <iostream>
 #include <fstream>
+#include <zlib.h>
+#ifdef HAVE_LIBDEFLATE
 #include <libdeflate.h>
+#endif
 #include "options.h"
-#include <stdio.h>
 
 using namespace std;
 
@@ -57,8 +59,9 @@ private:
 
 private:
 	string mFilename;
+#ifdef HAVE_LIBDEFLATE
 	libdeflate_compressor* mCompressor;
-	//ofstream* mOutStream;
+#endif
 	FILE* mFP;
 	bool mZipped;
 	int mCompression;

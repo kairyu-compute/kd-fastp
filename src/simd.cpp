@@ -1,5 +1,10 @@
-// SIMD-accelerated functions for fastp using Google Highway.
-// This file is compiled once per SIMD target via foreach_target.h.
+// Portable SIMD-accelerated functions for kd-fastp / fastp.
+// Supports native ARM64 NEON, baseline x86-64 SSE2, optional Google Highway
+// (-DFASTP_USE_HIGHWAY), and portable scalar fallback with zero x86-only flags.
+
+#include "simd.h"
+
+#ifdef FASTP_USE_HIGHWAY
 
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "src/simd.cpp"
@@ -12,8 +17,6 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-// --- Highway version compatibility shims ---
-// SumsOf2: pairwise widen-and-add (u8→u16, u16→u32). Added in Highway 1.1.0.
 #if !defined(HWY_MAJOR) || HWY_MAJOR < 1 || (HWY_MAJOR == 1 && HWY_MINOR < 1)
 template <class V>
 HWY_API hn::VFromD<hn::Repartition<hwy::MakeWide<hn::TFromV<V>>, hn::DFromV<V>>>
@@ -38,7 +41,6 @@ SumsOf2Fallback(V v) {
 using hn::SumsOf2;
 #endif
 
-// ReduceSum: horizontal sum of all lanes to scalar. Added in Highway 1.0.5.
 #if !defined(HWY_MAJOR) || (HWY_MAJOR == 0) || \
     (HWY_MAJOR == 1 && HWY_MINOR == 0 && (!defined(HWY_PATCH) || HWY_PATCH < 5))
 template <class D, class V>
@@ -49,14 +51,12 @@ HWY_API hn::TFromD<D> ReduceSumFallback(D d, V v) {
 #else
 using hn::ReduceSum;
 #endif
-// --- End compatibility shims ---
 
 void CountQualityMetricsImpl(const char* qualstr, const char* seqstr, int len,
                              char qualThreshold, int& lowQualNum, int& nBaseNum,
                              int& totalQual) {
     const hn::ScalableTag<uint8_t> d;
     const int N = hn::Lanes(d);
-
     const auto vThresh = hn::Set(d, static_cast<uint8_t>(qualThreshold));
     const auto vN = hn::Set(d, static_cast<uint8_t>('N'));
     const auto v33 = hn::Set(d, static_cast<uint8_t>(33));
@@ -65,47 +65,27 @@ void CountQualityMetricsImpl(const char* qualstr, const char* seqstr, int len,
     int nBase = 0;
     int qualSum = 0;
     int i = 0;
-
-    // Process in chunks, accumulating into wider types to avoid overflow.
-    // Process in blocks of up to 255 vectors to avoid u16 overflow during
-    // quality sum accumulation (255 * 255 = 65025 fits in u16).
     const int blockSize = 255 * N;
 
     for (int blockStart = 0; blockStart < len; blockStart += blockSize) {
         int blockEnd = blockStart + blockSize;
         if (blockEnd > len) blockEnd = len;
 
-        // Use u16 accumulator for quality sum within this block.
-        // SumsOf2 pairwise-adds adjacent u8 lanes into u16, avoiding
-        // PromoteUpperTo which is unavailable on HWY_SCALAR.
         const hn::ScalableTag<uint16_t> d16;
         auto vQualSum16 = hn::Zero(d16);
 
         for (i = blockStart; i + N <= blockEnd; i += N) {
             const auto vQual = hn::LoadU(d, reinterpret_cast<const uint8_t*>(qualstr + i));
             const auto vSeq = hn::LoadU(d, reinterpret_cast<const uint8_t*>(seqstr + i));
-
-            // Count bases with quality < threshold
-            const auto maskLowQ = hn::Lt(vQual, vThresh);
-            lowQual += hn::CountTrue(d, maskLowQ);
-
-            // Count N bases
-            const auto maskN = hn::Eq(vSeq, vN);
-            nBase += hn::CountTrue(d, maskN);
-
-            // Subtract 33 and accumulate quality into u16 accumulator.
-            // SumsOf2 adds adjacent u8 pairs -> u16, works on all targets.
-            const auto vQualAdj = hn::Sub(vQual, v33);
-            vQualSum16 = hn::Add(vQualSum16, SumsOf2(vQualAdj));
+            lowQual += hn::CountTrue(d, hn::Lt(vQual, vThresh));
+            nBase += hn::CountTrue(d, hn::Eq(vSeq, vN));
+            vQualSum16 = hn::Add(vQualSum16, SumsOf2(hn::Sub(vQual, v33)));
         }
 
-        // Reduce u16 accumulator to scalar via SumsOf2 -> u32 then ReduceSum
         const hn::ScalableTag<uint32_t> d32;
-        qualSum += static_cast<int>(
-            ReduceSum(d32, SumsOf2(vQualSum16)));
+        qualSum += static_cast<int>(ReduceSum(d32, SumsOf2(vQualSum16)));
     }
 
-    // Scalar tail
     for (; i < len; i++) {
         uint8_t qual = static_cast<uint8_t>(qualstr[i]);
         qualSum += qual - 33;
@@ -121,11 +101,6 @@ void CountQualityMetricsImpl(const char* qualstr, const char* seqstr, int len,
 void ReverseComplementImpl(const char* src, char* dst, int len) {
     const hn::ScalableTag<uint8_t> d;
     const int N = hn::Lanes(d);
-
-    // Complement via single table lookup on low nibble of ASCII code.
-    // DNA base low nibbles: A/a=1, C/c=3, T/t=4, G/g=7, N=14.
-    // Uppercase and lowercase share the same low nibble, so one table
-    // handles both.  Unmapped nibbles default to 'N'.
     HWY_ALIGN static const uint8_t kComplement[16] = {
         'N', 'T', 'N', 'G', 'A', 'N', 'N', 'C',
         'N', 'N', 'N', 'N', 'N', 'N', 'N', 'N'
@@ -136,19 +111,13 @@ void ReverseComplementImpl(const char* src, char* dst, int len) {
     int i = 0;
     for (; i + N <= len; i += N) {
         const auto v = hn::LoadU(d, reinterpret_cast<const uint8_t*>(src + i));
-        const auto indices = hn::And(v, vMask);
-        const auto comp = hn::TableLookupBytes(table, indices);
-
-        // Reverse and store at mirrored position
+        const auto comp = hn::TableLookupBytes(table, hn::And(v, vMask));
         const auto revComp = hn::Reverse(d, comp);
         hn::StoreU(revComp, d, reinterpret_cast<uint8_t*>(dst + len - i - N));
     }
-
-    // Scalar tail
     for (; i < len; i++) {
-        char base = src[i];
         char comp;
-        switch (base) {
+        switch (src[i]) {
             case 'A': case 'a': comp = 'T'; break;
             case 'T': case 't': comp = 'A'; break;
             case 'C': case 'c': comp = 'G'; break;
@@ -161,96 +130,90 @@ void ReverseComplementImpl(const char* src, char* dst, int len) {
 
 int CountAdjacentDiffsImpl(const char* data, int len) {
     if (len <= 1) return 0;
-
     const hn::ScalableTag<uint8_t> d;
     const int N = hn::Lanes(d);
-
     int diff = 0;
     int i = 0;
-
-    // Compare data[i..i+N-1] with data[i+1..i+N]
     for (; i + N < len; i += N) {
         const auto v1 = hn::LoadU(d, reinterpret_cast<const uint8_t*>(data + i));
         const auto v2 = hn::LoadU(d, reinterpret_cast<const uint8_t*>(data + i + 1));
-        const auto maskNe = hn::Ne(v1, v2);
-        diff += hn::CountTrue(d, maskNe);
+        diff += hn::CountTrue(d, hn::Ne(v1, v2));
     }
-
-    // Scalar tail
     for (; i < len - 1; i++) {
         if (data[i] != data[i + 1]) diff++;
     }
-
     return diff;
 }
 
 int CountMismatchesImpl(const char* a, const char* b, int len) {
     const hn::ScalableTag<uint8_t> d;
     const int N = hn::Lanes(d);
-
     int diff = 0;
     int i = 0;
-
     for (; i + N <= len; i += N) {
         const auto va = hn::LoadU(d, reinterpret_cast<const uint8_t*>(a + i));
         const auto vb = hn::LoadU(d, reinterpret_cast<const uint8_t*>(b + i));
-        const auto maskNe = hn::Ne(va, vb);
-        diff += hn::CountTrue(d, maskNe);
+        diff += hn::CountTrue(d, hn::Ne(va, vb));
     }
-
-    // Scalar tail
     for (; i < len; i++) {
         if (a[i] != b[i]) diff++;
     }
-
     return diff;
 }
 
 int CountMismatchesBoundedImpl(const char* a, const char* b, int len, int limit) {
     const hn::ScalableTag<uint8_t> d;
     const int N = hn::Lanes(d);
-
     int diff = 0;
     int i = 0;
-
     for (; i + N <= len; i += N) {
         const auto va = hn::LoadU(d, reinterpret_cast<const uint8_t*>(a + i));
         const auto vb = hn::LoadU(d, reinterpret_cast<const uint8_t*>(b + i));
-        const auto maskNe = hn::Ne(va, vb);
-        diff += hn::CountTrue(d, maskNe);
+        diff += hn::CountTrue(d, hn::Ne(va, vb));
         if (diff > limit) return diff;
     }
-
-    // Scalar tail
     for (; i < len; i++) {
         if (a[i] != b[i]) {
             diff++;
             if (diff > limit) return diff;
         }
     }
-
     return diff;
 }
 
-// NOLINTNEXTLINE(google-readability-namespace-comments)
 }  // namespace HWY_NAMESPACE
 }  // namespace fastp_simd
 HWY_AFTER_NAMESPACE();
 
-// ---- Dynamic dispatch wrappers (compiled once) ----
-#if HWY_ONCE
+#endif  // FASTP_USE_HIGHWAY
+
+#if !defined(FASTP_USE_HIGHWAY) || HWY_ONCE
 
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
 
+#if !defined(FASTP_USE_HIGHWAY) && (defined(__ARM_NEON) || defined(__aarch64__))
+#include <arm_neon.h>
+#define KD_FASTP_SIMD_NEON 1
+#elif !defined(FASTP_USE_HIGHWAY) && (defined(__SSE2__) || defined(__x86_64__))
+#include <emmintrin.h>
+#define KD_FASTP_SIMD_SSE2 1
+#endif
+
 namespace fastp_simd {
+
+#ifdef FASTP_USE_HIGHWAY
 
 HWY_EXPORT(CountQualityMetricsImpl);
 HWY_EXPORT(ReverseComplementImpl);
 HWY_EXPORT(CountAdjacentDiffsImpl);
 HWY_EXPORT(CountMismatchesImpl);
 HWY_EXPORT(CountMismatchesBoundedImpl);
+
+const char* simdBackendName() {
+    return "Google Highway";
+}
 
 void countQualityMetrics(const char* qualstr, const char* seqstr, int len,
                          char qualThreshold, int& lowQualNum, int& nBaseNum,
@@ -276,6 +239,346 @@ int countMismatchesBounded(const char* a, const char* b, int len, int limit) {
     return HWY_DYNAMIC_DISPATCH(CountMismatchesBoundedImpl)(a, b, len, limit);
 }
 
+#elif defined(KD_FASTP_SIMD_NEON)
+
+const char* simdBackendName() {
+    return "ARM64 NEON";
+}
+
+void countQualityMetrics(const char* qualstr, const char* seqstr, int len,
+                         char qualThreshold, int& lowQualNum, int& nBaseNum,
+                         int& totalQual) {
+    const uint8x16_t vThresh = vdupq_n_u8(static_cast<uint8_t>(qualThreshold));
+    const uint8x16_t vN = vdupq_n_u8(static_cast<uint8_t>('N'));
+    const uint8x16_t v33 = vdupq_n_u8(33);
+
+    int lowQual = 0;
+    int nBase = 0;
+    int qualSum = 0;
+    int i = 0;
+    // Up to 255 vectors per block avoids uint8_t lane overflow (low/N counts)
+    // and uint16_t lane overflow (pairwise sums of uint8_t <= 255*510? Wait:
+    // use 127 vectors per block so pairwise sum <= 127 * 510 = 64770 < 65535).
+    const int blockSize = 127 * 16;
+
+    for (int blockStart = 0; blockStart < len; blockStart += blockSize) {
+        int blockEnd = blockStart + blockSize;
+        if (blockEnd > len) blockEnd = len;
+
+        uint8x16_t vLowAcc = vdupq_n_u8(0);
+        uint8x16_t vNAcc = vdupq_n_u8(0);
+        uint16x8_t vQualSum16 = vdupq_n_u16(0);
+
+        for (i = blockStart; i + 16 <= blockEnd; i += 16) {
+            const uint8x16_t vQual = vld1q_u8(reinterpret_cast<const uint8_t*>(qualstr + i));
+            const uint8x16_t vSeq = vld1q_u8(reinterpret_cast<const uint8_t*>(seqstr + i));
+
+            // Mask lanes are 0xFF (-1 in mod-256 arithmetic) when true, so subtracting adds +1.
+            vLowAcc = vsubq_u8(vLowAcc, vcltq_u8(vQual, vThresh));
+            vNAcc = vsubq_u8(vNAcc, vceqq_u8(vSeq, vN));
+
+            const uint8x16_t vQualAdj = vsubq_u8(vQual, v33);
+            vQualSum16 = vpadalq_u8(vQualSum16, vQualAdj);
+        }
+
+        lowQual += static_cast<int>(vaddlvq_u8(vLowAcc));
+        nBase += static_cast<int>(vaddlvq_u8(vNAcc));
+        qualSum += static_cast<int>(vaddlvq_u16(vQualSum16));
+    }
+
+    for (; i < len; i++) {
+        uint8_t qual = static_cast<uint8_t>(qualstr[i]);
+        qualSum += static_cast<int>(qual) - 33;
+        if (qual < static_cast<uint8_t>(qualThreshold)) lowQual++;
+        if (seqstr[i] == 'N') nBase++;
+    }
+
+    lowQualNum = lowQual;
+    nBaseNum = nBase;
+    totalQual = qualSum;
+}
+
+void reverseComplement(const char* src, char* dst, int len) {
+    // Complement via single 16-byte NEON table lookup on ASCII low nibble:
+    // A/a=1->T, C/c=3->G, T/t=4->A, G/g=7->C, all other nibbles->N.
+    alignas(16) static const uint8_t kComplement[16] = {
+        'N', 'T', 'N', 'G', 'A', 'N', 'N', 'C',
+        'N', 'N', 'N', 'N', 'N', 'N', 'N', 'N'
+    };
+    const uint8x16_t table = vld1q_u8(kComplement);
+    const uint8x16_t vMask = vdupq_n_u8(0x0F);
+
+    int i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i));
+        const uint8x16_t comp = vqtbl1q_u8(table, vandq_u8(v, vMask));
+        const uint8x16_t rev64 = vrev64q_u8(comp);
+        const uint8x16_t revComp = vextq_u8(rev64, rev64, 8);
+        vst1q_u8(reinterpret_cast<uint8_t*>(dst + len - i - 16), revComp);
+    }
+
+    for (; i < len; i++) {
+        char comp;
+        switch (src[i]) {
+            case 'A': case 'a': comp = 'T'; break;
+            case 'T': case 't': comp = 'A'; break;
+            case 'C': case 'c': comp = 'G'; break;
+            case 'G': case 'g': comp = 'C'; break;
+            default: comp = 'N'; break;
+        }
+        dst[len - 1 - i] = comp;
+    }
+}
+
+int countAdjacentDiffs(const char* data, int len) {
+    if (len <= 1) return 0;
+
+    int diff = 0;
+    int i = 0;
+    const int limit = len - 1;
+    const int blockSize = 255 * 16;
+
+    for (int blockStart = 0; blockStart < limit; blockStart += blockSize) {
+        int blockEnd = blockStart + blockSize;
+        if (blockEnd > limit) blockEnd = limit;
+
+        uint8x16_t vDiffAcc = vdupq_n_u8(0);
+        for (i = blockStart; i + 16 <= blockEnd; i += 16) {
+            const uint8x16_t v1 = vld1q_u8(reinterpret_cast<const uint8_t*>(data + i));
+            const uint8x16_t v2 = vld1q_u8(reinterpret_cast<const uint8_t*>(data + i + 1));
+            const uint8x16_t maskNe = vmvnq_u8(vceqq_u8(v1, v2));
+            vDiffAcc = vsubq_u8(vDiffAcc, maskNe);
+        }
+        diff += static_cast<int>(vaddlvq_u8(vDiffAcc));
+    }
+
+    for (; i < limit; i++) {
+        if (data[i] != data[i + 1]) diff++;
+    }
+    return diff;
+}
+
+int countMismatches(const char* a, const char* b, int len) {
+    int diff = 0;
+    int i = 0;
+    const int blockSize = 255 * 16;
+
+    for (int blockStart = 0; blockStart < len; blockStart += blockSize) {
+        int blockEnd = blockStart + blockSize;
+        if (blockEnd > len) blockEnd = len;
+
+        uint8x16_t vDiffAcc = vdupq_n_u8(0);
+        for (i = blockStart; i + 16 <= blockEnd; i += 16) {
+            const uint8x16_t va = vld1q_u8(reinterpret_cast<const uint8_t*>(a + i));
+            const uint8x16_t vb = vld1q_u8(reinterpret_cast<const uint8_t*>(b + i));
+            const uint8x16_t maskNe = vmvnq_u8(vceqq_u8(va, vb));
+            vDiffAcc = vsubq_u8(vDiffAcc, maskNe);
+        }
+        diff += static_cast<int>(vaddlvq_u8(vDiffAcc));
+    }
+
+    for (; i < len; i++) {
+        if (a[i] != b[i]) diff++;
+    }
+    return diff;
+}
+
+int countMismatchesBounded(const char* a, const char* b, int len, int limit) {
+    const uint8x16_t vOne = vdupq_n_u8(1);
+    int diff = 0;
+    int i = 0;
+
+    for (; i + 16 <= len; i += 16) {
+        const uint8x16_t va = vld1q_u8(reinterpret_cast<const uint8_t*>(a + i));
+        const uint8x16_t vb = vld1q_u8(reinterpret_cast<const uint8_t*>(b + i));
+        const uint8x16_t neOne = vandq_u8(vmvnq_u8(vceqq_u8(va, vb)), vOne);
+        diff += static_cast<int>(vaddvq_u8(neOne));
+        if (diff > limit) return diff;
+    }
+
+    for (; i < len; i++) {
+        if (a[i] != b[i]) {
+            diff++;
+            if (diff > limit) return diff;
+        }
+    }
+    return diff;
+}
+
+#elif defined(KD_FASTP_SIMD_SSE2)
+
+const char* simdBackendName() {
+    return "x86-64 SSE2";
+}
+
+void countQualityMetrics(const char* qualstr, const char* seqstr, int len,
+                         char qualThreshold, int& lowQualNum, int& nBaseNum,
+                         int& totalQual) {
+    const __m128i vBias = _mm_set1_epi8(static_cast<char>(0x80));
+    const __m128i vThreshBiased = _mm_xor_si128(_mm_set1_epi8(qualThreshold), vBias);
+    const __m128i vN = _mm_set1_epi8('N');
+    const __m128i v33 = _mm_set1_epi8(33);
+    const __m128i vZero = _mm_setzero_si128();
+
+    int lowQual = 0;
+    int nBase = 0;
+    int qualSum = 0;
+    int i = 0;
+
+    for (; i + 16 <= len; i += 16) {
+        const __m128i vQual = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qualstr + i));
+        const __m128i vSeq = _mm_loadu_si128(reinterpret_cast<const __m128i*>(seqstr + i));
+
+        const __m128i vQualBiased = _mm_xor_si128(vQual, vBias);
+        const int maskLow = _mm_movemask_epi8(_mm_cmplt_epi8(vQualBiased, vThreshBiased));
+        lowQual += __builtin_popcount(static_cast<unsigned int>(maskLow));
+
+        const int maskN = _mm_movemask_epi8(_mm_cmpeq_epi8(vSeq, vN));
+        nBase += __builtin_popcount(static_cast<unsigned int>(maskN));
+
+        const __m128i vQualAdj = _mm_sub_epi8(vQual, v33);
+        const __m128i vSad = _mm_sad_epu8(vQualAdj, vZero);
+        qualSum += _mm_cvtsi128_si32(vSad) + _mm_cvtsi128_si32(_mm_srli_si128(vSad, 8));
+    }
+
+    for (; i < len; i++) {
+        uint8_t qual = static_cast<uint8_t>(qualstr[i]);
+        qualSum += static_cast<int>(qual) - 33;
+        if (qual < static_cast<uint8_t>(qualThreshold)) lowQual++;
+        if (seqstr[i] == 'N') nBase++;
+    }
+
+    lowQualNum = lowQual;
+    nBaseNum = nBase;
+    totalQual = qualSum;
+}
+
+void reverseComplement(const char* src, char* dst, int len) {
+    static const char kComp[16] = {
+        'N', 'T', 'N', 'G', 'A', 'N', 'N', 'C',
+        'N', 'N', 'N', 'N', 'N', 'N', 'N', 'N'
+    };
+    for (int i = 0; i < len; i++) {
+        dst[len - 1 - i] = kComp[static_cast<unsigned char>(src[i]) & 0x0F];
+    }
+}
+
+int countAdjacentDiffs(const char* data, int len) {
+    if (len <= 1) return 0;
+    int diff = 0;
+    int i = 0;
+    for (; i + 16 < len; i += 16) {
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + 1));
+        const int eqMask = _mm_movemask_epi8(_mm_cmpeq_epi8(v1, v2));
+        diff += 16 - __builtin_popcount(static_cast<unsigned int>(eqMask));
+    }
+    for (; i < len - 1; i++) {
+        if (data[i] != data[i + 1]) diff++;
+    }
+    return diff;
+}
+
+int countMismatches(const char* a, const char* b, int len) {
+    int diff = 0;
+    int i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+        const int eqMask = _mm_movemask_epi8(_mm_cmpeq_epi8(va, vb));
+        diff += 16 - __builtin_popcount(static_cast<unsigned int>(eqMask));
+    }
+    for (; i < len; i++) {
+        if (a[i] != b[i]) diff++;
+    }
+    return diff;
+}
+
+int countMismatchesBounded(const char* a, const char* b, int len, int limit) {
+    int diff = 0;
+    int i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+        const int eqMask = _mm_movemask_epi8(_mm_cmpeq_epi8(va, vb));
+        diff += 16 - __builtin_popcount(static_cast<unsigned int>(eqMask));
+        if (diff > limit) return diff;
+    }
+    for (; i < len; i++) {
+        if (a[i] != b[i]) {
+            diff++;
+            if (diff > limit) return diff;
+        }
+    }
+    return diff;
+}
+
+#else
+
+const char* simdBackendName() {
+    return "Portable Scalar";
+}
+
+void countQualityMetrics(const char* qualstr, const char* seqstr, int len,
+                         char qualThreshold, int& lowQualNum, int& nBaseNum,
+                         int& totalQual) {
+    int lowQual = 0;
+    int nBase = 0;
+    int qualSum = 0;
+    for (int i = 0; i < len; i++) {
+        uint8_t qual = static_cast<uint8_t>(qualstr[i]);
+        qualSum += static_cast<int>(qual) - 33;
+        if (qual < static_cast<uint8_t>(qualThreshold)) lowQual++;
+        if (seqstr[i] == 'N') nBase++;
+    }
+    lowQualNum = lowQual;
+    nBaseNum = nBase;
+    totalQual = qualSum;
+}
+
+void reverseComplement(const char* src, char* dst, int len) {
+    for (int i = 0; i < len; i++) {
+        char comp;
+        switch (src[i]) {
+            case 'A': case 'a': comp = 'T'; break;
+            case 'T': case 't': comp = 'A'; break;
+            case 'C': case 'c': comp = 'G'; break;
+            case 'G': case 'g': comp = 'C'; break;
+            default: comp = 'N'; break;
+        }
+        dst[len - 1 - i] = comp;
+    }
+}
+
+int countAdjacentDiffs(const char* data, int len) {
+    int diff = 0;
+    for (int i = 0; i < len - 1; i++) {
+        if (data[i] != data[i + 1]) diff++;
+    }
+    return diff;
+}
+
+int countMismatches(const char* a, const char* b, int len) {
+    int diff = 0;
+    for (int i = 0; i < len; i++) {
+        if (a[i] != b[i]) diff++;
+    }
+    return diff;
+}
+
+int countMismatchesBounded(const char* a, const char* b, int len, int limit) {
+    int diff = 0;
+    for (int i = 0; i < len; i++) {
+        if (a[i] != b[i]) {
+            diff++;
+            if (diff > limit) return diff;
+        }
+    }
+    return diff;
+}
+
+#endif
+
 // ---- Scalar reference implementations for testing ----
 
 static void scalarCountQualityMetrics(const char* qualstr, const char* seqstr,
@@ -287,7 +590,7 @@ static void scalarCountQualityMetrics(const char* qualstr, const char* seqstr,
     totalQual = 0;
     for (int i = 0; i < len; i++) {
         uint8_t q = static_cast<uint8_t>(qualstr[i]);
-        totalQual += q - 33;
+        totalQual += static_cast<int>(q) - 33;
         if (q < static_cast<uint8_t>(qualThreshold)) lowQualNum++;
         if (seqstr[i] == 'N') nBaseNum++;
     }
@@ -327,39 +630,32 @@ bool testSimd() {
     bool pass = true;
 
     // --- reverseComplement ---
-    // Basic case
     {
         const char* in = "AAAATTTTCCCCGGGG";
         int len = 16;
-        char out[16];
+        char out[16], ref[16];
         reverseComplement(in, out, len);
-        char ref[16];
         scalarReverseComplement(in, ref, len);
         if (memcmp(out, ref, len) != 0) {
             fprintf(stderr, "FAIL: reverseComplement basic\n");
             pass = false;
         }
     }
-    // Mixed case
     {
         const char* in = "AaTtCcGgN";
         int len = 9;
-        char out[9];
+        char out[9], ref[9];
         reverseComplement(in, out, len);
-        char ref[9];
         scalarReverseComplement(in, ref, len);
         if (memcmp(out, ref, len) != 0) {
             fprintf(stderr, "FAIL: reverseComplement mixed case\n");
             pass = false;
         }
     }
-    // Empty
     {
         char out[1] = {'X'};
         reverseComplement("", out, 0);
-        // Should not crash; out unchanged
     }
-    // Length 1
     {
         char out[1];
         reverseComplement("A", out, 1);
@@ -368,7 +664,6 @@ bool testSimd() {
             pass = false;
         }
     }
-    // Long string (> typical SIMD width) to exercise SIMD + tail
     {
         const char* in = "ATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG";
         int len = 68;
@@ -382,9 +677,7 @@ bool testSimd() {
     }
 
     // --- countQualityMetrics ---
-    // Basic
     {
-        // qual: "IIIII" (phred 40 each), seq: "ACGTN"
         const char* qual = "IIIII";
         const char* seq = "ACGTN";
         int lowQ = 0, nBase = 0, totalQ = 0;
@@ -392,14 +685,12 @@ bool testSimd() {
         int refLowQ = 0, refNBase = 0, refTotalQ = 0;
         scalarCountQualityMetrics(qual, seq, 5, '5', refLowQ, refNBase, refTotalQ);
         if (lowQ != refLowQ || nBase != refNBase || totalQ != refTotalQ) {
-            fprintf(stderr, "FAIL: countQualityMetrics basic (lowQ=%d/%d nBase=%d/%d totalQ=%d/%d)\n",
-                    lowQ, refLowQ, nBase, refNBase, totalQ, refTotalQ);
+            fprintf(stderr, "FAIL: countQualityMetrics basic\n");
             pass = false;
         }
     }
-    // All low quality
     {
-        const char* qual = "!!!!!!!!!!";  // phred 0
+        const char* qual = "!!!!!!!!!!";
         const char* seq = "AAAAAAAAAA";
         int lowQ = 0, nBase = 0, totalQ = 0;
         countQualityMetrics(qual, seq, 10, '5', lowQ, nBase, totalQ);
@@ -410,7 +701,6 @@ bool testSimd() {
             pass = false;
         }
     }
-    // Long string with mixed content
     {
         const char qual[] = "IIIIII!!!!!IIIII55555NNNNN!!!!!IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII";
         const char seq[]  = "ACGTNNACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTNACGTNACG";
@@ -420,142 +710,92 @@ bool testSimd() {
         int refLowQ = 0, refNBase = 0, refTotalQ = 0;
         scalarCountQualityMetrics(qual, seq, len, '5', refLowQ, refNBase, refTotalQ);
         if (lowQ != refLowQ || nBase != refNBase || totalQ != refTotalQ) {
-            fprintf(stderr, "FAIL: countQualityMetrics long (lowQ=%d/%d nBase=%d/%d totalQ=%d/%d)\n",
+            fprintf(stderr, "FAIL: countQualityMetrics long\n");
+            pass = false;
+        }
+    }
+    // Multi-block stress test (> 255*16 = 4080 bases) to catch accumulator overflow
+    {
+        const int bigLen = 5000;
+        char bigQual[bigLen];
+        char bigSeq[bigLen];
+        char bigOut[bigLen];
+        char bigRef[bigLen];
+        const char alphabet[5] = {'A', 'C', 'G', 'T', 'N'};
+        for (int k = 0; k < bigLen; k++) {
+            bigSeq[k] = alphabet[k % 5];
+            bigQual[k] = static_cast<char>(33 + (k % 42));
+        }
+        int lowQ = 0, nBase = 0, totalQ = 0;
+        countQualityMetrics(bigQual, bigSeq, bigLen, '5', lowQ, nBase, totalQ);
+        int refLowQ = 0, refNBase = 0, refTotalQ = 0;
+        scalarCountQualityMetrics(bigQual, bigSeq, bigLen, '5', refLowQ, refNBase, refTotalQ);
+        if (lowQ != refLowQ || nBase != refNBase || totalQ != refTotalQ) {
+            fprintf(stderr, "FAIL: countQualityMetrics 5000bp (lowQ=%d/%d nBase=%d/%d totalQ=%d/%d)\n",
                     lowQ, refLowQ, nBase, refNBase, totalQ, refTotalQ);
+            pass = false;
+        }
+        reverseComplement(bigSeq, bigOut, bigLen);
+        scalarReverseComplement(bigSeq, bigRef, bigLen);
+        if (memcmp(bigOut, bigRef, bigLen) != 0) {
+            fprintf(stderr, "FAIL: reverseComplement 5000bp\n");
+            pass = false;
+        }
+        int adj = countAdjacentDiffs(bigSeq, bigLen);
+        int adjRef = scalarCountAdjacentDiffs(bigSeq, bigLen);
+        if (adj != adjRef) {
+            fprintf(stderr, "FAIL: countAdjacentDiffs 5000bp (%d vs %d)\n", adj, adjRef);
+            pass = false;
+        }
+        int mm = countMismatches(bigSeq, bigOut, bigLen);
+        int mmRef = scalarCountMismatches(bigSeq, bigOut, bigLen);
+        if (mm != mmRef) {
+            fprintf(stderr, "FAIL: countMismatches 5000bp (%d vs %d)\n", mm, mmRef);
             pass = false;
         }
     }
 
     // --- countAdjacentDiffs ---
-    // All same
     {
-        int d = countAdjacentDiffs("AAAAAAAAAA", 10);
-        if (d != 0) {
-            fprintf(stderr, "FAIL: countAdjacentDiffs all-same got %d\n", d);
+        if (countAdjacentDiffs("AAAAAAAAAA", 10) != 0) {
+            fprintf(stderr, "FAIL: countAdjacentDiffs all-same\n");
             pass = false;
         }
-    }
-    // All different
-    {
         const char* s = "ACACACACAC";
-        int d = countAdjacentDiffs(s, 10);
-        int ref = scalarCountAdjacentDiffs(s, 10);
-        if (d != ref) {
-            fprintf(stderr, "FAIL: countAdjacentDiffs all-diff got %d expected %d\n", d, ref);
+        if (countAdjacentDiffs(s, 10) != scalarCountAdjacentDiffs(s, 10)) {
+            fprintf(stderr, "FAIL: countAdjacentDiffs all-diff\n");
             pass = false;
         }
-    }
-    // Length 0 and 1
-    {
-        if (countAdjacentDiffs("A", 1) != 0) {
-            fprintf(stderr, "FAIL: countAdjacentDiffs len=1\n");
+        if (countAdjacentDiffs("A", 1) != 0 || countAdjacentDiffs("", 0) != 0) {
+            fprintf(stderr, "FAIL: countAdjacentDiffs short\n");
             pass = false;
         }
-        if (countAdjacentDiffs("", 0) != 0) {
-            fprintf(stderr, "FAIL: countAdjacentDiffs len=0\n");
-            pass = false;
-        }
-    }
-    // Long string
-    {
-        const char* s = "ATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG";
-        int len = 68;
-        int d = countAdjacentDiffs(s, len);
-        int ref = scalarCountAdjacentDiffs(s, len);
-        if (d != ref) {
-            fprintf(stderr, "FAIL: countAdjacentDiffs long got %d expected %d\n", d, ref);
+        const char* l = "ATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG";
+        if (countAdjacentDiffs(l, 68) != scalarCountAdjacentDiffs(l, 68)) {
+            fprintf(stderr, "FAIL: countAdjacentDiffs long\n");
             pass = false;
         }
     }
 
-    // --- countMismatches ---
-    // Identical
+    // --- countMismatches & countMismatchesBounded ---
     {
         const char* s = "ACGTACGTACGT";
-        int d = countMismatches(s, s, 12);
-        if (d != 0) {
-            fprintf(stderr, "FAIL: countMismatches identical got %d\n", d);
+        if (countMismatches(s, s, 12) != 0 || countMismatches("AAAA", "TTTT", 4) != 4 ||
+            countMismatches("A", "T", 0) != 0) {
+            fprintf(stderr, "FAIL: countMismatches basic\n");
             pass = false;
         }
-    }
-    // All different
-    {
-        int d = countMismatches("AAAA", "TTTT", 4);
-        if (d != 4) {
-            fprintf(stderr, "FAIL: countMismatches all-diff got %d\n", d);
-            pass = false;
-        }
-    }
-    // Long string
-    {
-        const char* a = "ATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG";
-        const char* b = "ATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG";
-        int d = countMismatches(a, b, 68);
-        if (d != 0) {
-            fprintf(stderr, "FAIL: countMismatches long-identical got %d\n", d);
-            pass = false;
-        }
-    }
-    {
         const char* a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         const char* b = "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT";
-        int d = countMismatches(a, b, 66);
-        if (d != 66) {
-            fprintf(stderr, "FAIL: countMismatches long-alldiff got %d\n", d);
+        if (countMismatches(a, b, 66) != 66) {
+            fprintf(stderr, "FAIL: countMismatches long-alldiff\n");
             pass = false;
         }
-    }
-    // Length 0
-    {
-        int d = countMismatches("A", "T", 0);
-        if (d != 0) {
-            fprintf(stderr, "FAIL: countMismatches len=0 got %d\n", d);
-            pass = false;
-        }
-    }
-
-    // --- countMismatchesBounded ---
-    // Under limit
-    {
-        int d = countMismatchesBounded("ACGTACGT", "ACGTACGT", 8, 2);
-        if (d != 0) {
-            fprintf(stderr, "FAIL: countMismatchesBounded identical got %d\n", d);
-            pass = false;
-        }
-    }
-    // Exactly at limit
-    {
-        int d = countMismatchesBounded("AACG", "TTCG", 4, 2);
-        if (d != 2) {
-            fprintf(stderr, "FAIL: countMismatchesBounded at-limit got %d\n", d);
-            pass = false;
-        }
-    }
-    // Over limit (early exit)
-    {
-        int d = countMismatchesBounded("AAAA", "TTTT", 4, 1);
-        if (d <= 1) {
-            fprintf(stderr, "FAIL: countMismatchesBounded over-limit got %d\n", d);
-            pass = false;
-        }
-    }
-    // Long string, under limit
-    {
-        const char* a = "ATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG";
-        const char* b = "ATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCG";
-        int d = countMismatchesBounded(a, b, 68, 5);
-        if (d != 0) {
-            fprintf(stderr, "FAIL: countMismatchesBounded long-identical got %d\n", d);
-            pass = false;
-        }
-    }
-    // Long string, over limit (should exit early)
-    {
-        const char* a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        const char* b = "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT";
-        int d = countMismatchesBounded(a, b, 66, 3);
-        if (d <= 3) {
-            fprintf(stderr, "FAIL: countMismatchesBounded long-over got %d\n", d);
+        if (countMismatchesBounded("ACGTACGT", "ACGTACGT", 8, 2) != 0 ||
+            countMismatchesBounded("AACG", "TTCG", 4, 2) != 2 ||
+            countMismatchesBounded("AAAA", "TTTT", 4, 1) <= 1 ||
+            countMismatchesBounded(a, b, 66, 3) <= 3) {
+            fprintf(stderr, "FAIL: countMismatchesBounded\n");
             pass = false;
         }
     }
@@ -565,4 +805,4 @@ bool testSimd() {
 
 }  // namespace fastp_simd
 
-#endif  // HWY_ONCE
+#endif  // !FASTP_USE_HIGHWAY || HWY_ONCE

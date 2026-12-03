@@ -49,11 +49,14 @@ Duplicate::Duplicate(Options* opt) {
     mOffsetMask = PRIME_ARRAY_LEN * mBufNum - 1;
 
     mBufLenInBits = mBufLenInBytes << 3;
-    mDupBuf = new atomic_uchar[mBufLenInBytes * mBufNum];
+    static_assert(sizeof(atomic_uchar) == 1, "atomic_uchar must be 1 byte");
+    // Use calloc for OS zero-filled demand-paged virtual memory instead of
+    // touching every page upfront with memset (identical 0-initialized Bloom
+    // filter bits with substantially lower physical footprint on small/medium runs).
+    mDupBuf = static_cast<atomic_uchar*>(calloc(mBufLenInBytes * mBufNum, sizeof(atomic_uchar)));
     if(!mDupBuf) {
         error_exit("Out of memory, failed to allocate " + to_string(mBufLenInBytes * mBufNum) + " bytes buffer for duplication analysis, please reduce the dup_accuracy_level and try again.");
     }
-    memset(mDupBuf, 0, sizeof(atomic_uchar) * mBufLenInBytes * mBufNum);
 
     mPrimeArrays = new uint64[mBufNum * PRIME_ARRAY_LEN];
     memset(mPrimeArrays, 0, sizeof(uint64) * mBufNum * PRIME_ARRAY_LEN);
@@ -84,7 +87,7 @@ void Duplicate::initPrimeArrays() {
 }
 
 Duplicate::~Duplicate(){
-    delete[] mDupBuf;
+    free(mDupBuf);
     delete[] mPrimeArrays;
 }
 

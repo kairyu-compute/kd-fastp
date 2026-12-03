@@ -7,7 +7,7 @@
 ReadPool::ReadPool(Options* opt){
     mOptions = opt;
     initBufferLists();
-    mLimit = PACK_SIZE * PACK_IN_MEM_LIMIT;
+    mLimit = PACK_SIZE * packInMemLimit(mOptions->thread, mOptions->packInMemLimitOverride);
     if(mOptions->interleavedInput)
         mLimit *= 2;
     mIsFull = false;

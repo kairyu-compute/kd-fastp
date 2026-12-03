@@ -31,14 +31,15 @@ SOFTWARE.
 #include "common.h"
 #include <iostream>
 #include <fstream>
-#include <isa-l/igzip_lib.h>
+#include <zlib.h>
 #include "readpool.h"
 
 class BgzfMtReader;
 
 class FastqReader{
 public:
-	FastqReader(string filename, bool hasQuality = true, bool phred64=false, int bgzfThreadBudget=0);
+	FastqReader(string filename, bool hasQuality = true, bool phred64=false,
+	            int bgzfThreadBudget=0, size_t readerBufSize=0, int maxBgzfRingSlots=64);
 	~FastqReader();
 	bool isZipped();
 
@@ -62,21 +63,25 @@ private:
 	void getLine(string* line);
 	void clearLineBreaks(char* line);
 	void readToBuf();
-	void readToBufIgzip();
+	void readToBufZlib();
+	bool tryInitLibdeflateSingleMember();
 	bool bufferFinished();
 
 private:
 	string mFilename;
-	struct isal_gzip_header mGzipHeader;
-	struct inflate_state mGzipState;
+	z_stream mZStream;
+	bool mZStreamInit;
+	bool mZlibEof;
 	unsigned char *mGzipInputBuffer;
-	unsigned char *mGzipOutputBuffer;
 	size_t mGzipInputBufferSize;
-	size_t mGzipOutputBufferSize;
 	size_t mGzipInputUsedBytes;
+	char* mMemDecompBuf;
+	size_t mMemDecompLen;
+	size_t mMemDecompPos;
 	FILE* mFile;
 	bool mZipped;
 	char* mFastqBuf;
+	size_t mFastqBufSize;
 	int mBufDataLen;
 	int mBufUsedLen;
 	bool mStdinMode;
@@ -84,16 +89,18 @@ private:
 	long mCounter;
 	bool mHasQuality;
 	bool mPhred64;
-    ReadPool* mReadPool;
-    BgzfMtReader* mBgzfReader;
-    int mBgzfThreadBudget;
-
+	ReadPool* mReadPool;
+	BgzfMtReader* mBgzfReader;
+	int mBgzfThreadBudget;
+	int mMaxBgzfRingSlots;
 };
 
 class FastqReaderPair{
 public:
 	FastqReaderPair(FastqReader* left, FastqReader* right);
-	FastqReaderPair(string leftName, string rightName, bool hasQuality = true, bool phred64 = false, bool interleaved = false);
+	FastqReaderPair(string leftName, string rightName, bool hasQuality = true, bool phred64 = false,
+	                bool interleaved = false, int bgzfThreadBudget = 0,
+	                size_t readerBufSize = 0, int maxBgzfRingSlots = 64);
 	~FastqReaderPair();
 	void read(ReadPair* pair);
 	bool eof();
